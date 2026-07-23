@@ -21,10 +21,21 @@ file browser, a todo list, embedded cPanel, an FTP client, and its settings.
 └──────────┴─────────────────────────────────────────────────┘
 ```
 
+## Download
+
+Grab the latest **[Hangar.app from Releases](https://github.com/wkpdd/hangar/releases/latest)**
+(macOS, Apple Silicon), unzip, and move it to Applications.
+
+The build is **unsigned**, so the first time you open it macOS Gatekeeper will
+block a plain double-click. **Right-click the app → Open** once, and it opens
+normally forever after. Requirements: macOS on Apple Silicon, Node.js
+(`brew install node`), and code-server (`brew install code-server`) for the
+Editor tab. Everything runs on `127.0.0.1` — nothing leaves your Mac.
+
 ## Running it
 
-The app is installed at `/Applications/Hangar.app` — just open it. It starts its
-own backend and its own `code-server` instance, both bound to `127.0.0.1`.
+Once installed, just open `Hangar.app` — it starts its own backend and its own
+`code-server` instance, both bound to `127.0.0.1`.
 
 For development, run the backend on its own and open http://127.0.0.1:7788:
 
