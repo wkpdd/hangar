@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hangar</title>
+<link rel="stylesheet" href="/vendor/xterm/css/xterm.css" />
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<div id="titlebar-drag"></div>
+<div id="app">
+  <aside id="sidebar">
+    <header class="side-head">
+      <button id="btn-collapse" class="icon-btn" title="Collapse sidebar (⌘B)">«</button>
+      <button id="profile-btn" class="brand" title="Switch profile">
+        <span id="profile-name">Default</span><span class="caret">▾</span>
+      </button>
+      <button id="btn-add" class="icon-btn" title="Add projects">+</button>
+    </header>
+    <div id="profile-menu" class="menu hidden"></div>
+    <div class="side-search">
+      <input id="filter" type="search" placeholder="Filter…" autocomplete="off" />
+    </div>
+    <nav id="project-list" class="project-list"></nav>
+
+    <section id="clips">
+      <header class="clips-head">
+        <button id="clips-toggle" class="icon-btn" title="Show/hide clipboard">▾</button>
+        <span class="clips-title">Clipboard</span>
+        <span id="clips-count" class="p-badge"></span>
+        <button id="clip-grab" class="icon-btn" title="Save what's on the clipboard now">⎘</button>
+        <button id="clip-new" class="icon-btn" title="New clip">+</button>
+      </header>
+      <div id="clips-list" class="clips-list"></div>
+    </section>
+
+    <footer class="side-foot">
+      <span id="cs-status" class="pill" title="code-server">cs</span>
+      <a id="credit" href="https://h47.io" title="Made by h47.io — source of ideas">made by h47.io</a>
+    </footer>
+  </aside>
+
+  <main id="main">
+    <header id="topbar">
+      <span id="crumb-name" title="">No project</span>
+      <nav id="tabs" class="tabs"></nav>
+      <span class="spacer"></span>
+      <button id="btn-palette" class="icon-btn" title="Command palette (⌘K)">⌘K</button>
+      <button id="btn-split" class="icon-btn" title="Split view (⌘\)">◫</button>
+      <button id="btn-swap" class="icon-btn hidden" title="Swap panes (⌘⇧\)">⇄</button>
+      <button id="btn-finder" class="icon-btn" title="Reveal in Finder">⤷</button>
+    </header>
+
+    <section id="panes">
+      <div id="split-divider" class="hidden"></div>
+      <div id="empty-state" class="empty">
+        <h1>No project selected</h1>
+        <p>Add your projects from the sidebar, then pick one.</p>
+        <button id="empty-add" class="primary-btn">Add projects</button>
+      </div>
+
+      <div class="pane" data-pane="code"><div id="code-hosts" class="host-stack"></div></div>
+
+      <div class="pane" data-pane="terminal"><div id="terminal-hosts" class="host-stack"></div></div>
+
+      <div class="pane" data-pane="claude">
+        <div id="claude-bar" class="bar">
+          <select id="claude-model" title="Model"></select>
+          <input id="claude-model-custom" class="hidden" type="text" placeholder="claude-sonnet-4-6" size="18" title="Full model name" />
+          <select id="claude-effort" title="Effort level"></select>
+          <select id="claude-version" title="CLI version"></select>
+          <input id="claude-custom" class="hidden" type="text" placeholder="2.1.100" size="9" title="Pinned CLI version" />
+          <label class="check"><input id="claude-resume" type="checkbox" /> continue</label>
+          <span class="spacer"></span>
+          <span id="claude-running" class="pill hidden"></span>
+          <button id="claude-start" class="primary-btn">Start</button>
+          <button id="claude-restart" class="ghost-btn">Restart</button>
+        </div>
+        <div id="claude-hosts" class="host-stack"></div>
+      </div>
+
+      <div class="pane" data-pane="run">
+        <div class="bar">
+          <div id="run-tasks" class="subtabs"></div>
+          <span class="spacer"></span>
+          <span id="run-url" class="pill hidden"></span>
+          <button id="run-open" class="ghost-btn hidden">Open</button>
+          <button id="run-start" class="primary-btn">Start</button>
+          <button id="run-stop" class="ghost-btn">Stop</button>
+        </div>
+        <div id="run-hosts" class="host-stack"></div>
+      </div>
+
+      <div class="pane" data-pane="deploy">
+        <div class="bar">
+          <span id="deploy-target" class="pill">—</span>
+          <label class="check" title="Remove remote files that no longer exist locally">
+            <input id="deploy-delete" type="checkbox" /> delete extras
+          </label>
+          <span class="spacer"></span>
+          <span id="deploy-stats" class="pill hidden"></span>
+          <button id="deploy-dry" class="ghost-btn">Dry run</button>
+          <button id="deploy-go" class="primary-btn">Deploy</button>
+          <button id="deploy-cancel" class="ghost-btn hidden">Cancel</button>
+        </div>
+        <div class="deploy-split">
+          <div id="deploy-files" class="file-list"></div>
+          <div id="deploy-log" class="deploy-log"></div>
+        </div>
+        <div id="deploy-history" class="deploy-history"></div>
+      </div>
+
+      <div class="pane" data-pane="git">
+        <div class="bar">
+          <span id="git-branch" class="pill">—</span>
+          <span id="git-sync" class="pill hidden"></span>
+          <span id="git-remote" class="crumb-path"></span>
+          <span class="spacer"></span>
+          <button id="git-refresh" class="ghost-btn">Refresh</button>
+          <button id="git-pull" class="ghost-btn">Pull</button>
+          <button id="git-push" class="ghost-btn">Push</button>
+        </div>
+        <div class="git-split">
+          <div class="git-files">
+            <div class="git-head">
+              <span>Staged</span>
+              <button id="git-unstage-all" class="ghost-btn" title="Unstage everything">−</button>
+            </div>
+            <div id="git-staged" class="file-list"></div>
+            <div class="git-head">
+              <span>Changes</span>
+              <button id="git-stage-all" class="ghost-btn" title="Stage everything">+</button>
+            </div>
+            <div id="git-unstaged" class="file-list"></div>
+          </div>
+          <div id="git-diff" class="git-diff"><div class="preview-empty">Select a file to see its diff</div></div>
+        </div>
+        <div class="bar git-commit">
+          <input id="git-message" type="text" placeholder="Commit message…" />
+          <button id="git-commit-btn" class="primary-btn">Commit</button>
+        </div>
+      </div>
+
+      <div class="pane" data-pane="files">
+        <div id="files-bar" class="bar">
+          <button id="files-up" class="ghost-btn">↑</button>
+          <span id="files-crumb" class="crumb-path"></span>
+          <span class="spacer"></span>
+          <label class="check"><input id="files-hidden" type="checkbox" /> hidden</label>
+          <button id="files-refresh" class="ghost-btn">Refresh</button>
+        </div>
+        <div class="files-split">
+          <div id="file-list" class="file-list"></div>
+          <div id="file-preview" class="file-preview"><div class="preview-empty">Select a file to preview</div></div>
+        </div>
+      </div>
+
+      <div class="pane" data-pane="todo">
+        <div class="bar">
+          <input id="todo-input" type="text" placeholder="Add a task and press Enter…" />
+          <button id="todo-add" class="primary-btn">Add</button>
+          <span class="spacer"></span>
+          <span id="todo-count" class="pill"></span>
+          <label class="check"><input id="todo-show-done" type="checkbox" checked /> show done</label>
+          <button id="todo-clear" class="ghost-btn">Clear done</button>
+        </div>
+        <div id="todo-list" class="todo-list"></div>
+      </div>
+
+      <div class="pane" data-pane="cpanel">
+        <div id="cpanel-bar" class="bar">
+          <div id="cpanel-subtabs" class="subtabs"></div>
+          <span class="spacer"></span>
+          <button id="cpanel-external" class="ghost-btn">Open in browser</button>
+          <button id="cpanel-reload" class="ghost-btn">Reload</button>
+        </div>
+        <div id="cpanel-hosts" class="host-stack"></div>
+      </div>
+
+      <div class="pane" data-pane="ftp">
+        <div id="ftp-bar" class="bar">
+          <span id="ftp-target" class="pill"></span>
+          <span class="spacer"></span>
+          <button id="ftp-test" class="ghost-btn">Test</button>
+          <button id="ftp-refresh" class="ghost-btn">Refresh</button>
+        </div>
+        <div class="ftp-split">
+          <div class="ftp-pane">
+            <div class="ftp-head">
+              <button id="ftp-local-up" class="ghost-btn">↑</button>
+              <span id="ftp-local-crumb" class="crumb-path">local</span>
+              <span class="spacer"></span>
+              <span id="ftp-local-count" class="ftp-count"></span>
+              <button id="ftp-local-all" class="ghost-btn" title="Select all / none">☑</button>
+            </div>
+            <div id="ftp-local" class="file-list"></div>
+          </div>
+          <div class="ftp-mid">
+            <button id="ftp-upload" class="ghost-btn" title="Upload selected local file">→</button>
+            <button id="ftp-download" class="ghost-btn" title="Download selected remote file">←</button>
+            <button id="ftp-mkdir" class="ghost-btn" title="New remote folder">＋</button>
+            <button id="ftp-delete" class="danger-btn" title="Delete remote item">🗑</button>
+          </div>
+          <div class="ftp-pane">
+            <div class="ftp-head">
+              <button id="ftp-remote-up" class="ghost-btn">↑</button>
+              <span id="ftp-remote-crumb" class="crumb-path">remote</span>
+              <span class="spacer"></span>
+              <span id="ftp-remote-count" class="ftp-count"></span>
+              <button id="ftp-remote-all" class="ghost-btn" title="Select all / none">☑</button>
+            </div>
+            <div id="ftp-remote" class="file-list"></div>
+          </div>
+        </div>
+        <div id="ftp-status" class="ftp-status"></div>
+      </div>
+
+      <div class="pane" data-pane="settings">
+        <div id="settings-body" class="settings-body"></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modal-backdrop" class="hidden">
+  <div id="modal">
+    <header id="modal-title">Add projects</header>
+    <div id="modal-body"></div>
+    <footer id="modal-foot"></footer>
+  </div>
+</div>
+
+<div id="palette-backdrop" class="hidden">
+  <div id="palette" role="dialog" aria-label="Command palette">
+    <div id="palette-input-row">
+      <span id="palette-mode" class="hidden"></span>
+      <input id="palette-input" type="text" autocomplete="off" spellcheck="false"
+             placeholder="Type a command, project or file…  (? for help)" />
+    </div>
+    <div id="palette-results"></div>
+    <div id="palette-foot">
+      <span><b>↑↓</b> navigate</span>
+      <span><b>⏎</b> run</span>
+      <span><b>⇥</b> drill in</span>
+      <span><b>esc</b> close</span>
+      <span class="spacer"></span>
+      <span id="palette-hint"></span>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<script src="/vendor/xterm/lib/xterm.js"></script>
+<script src="/vendor/addon-fit/lib/addon-fit.js"></script>
+<script src="/vendor/addon-web-links/lib/addon-web-links.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

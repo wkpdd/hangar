@@ -1,0 +1,3324 @@
+'use strict';
+
+window.__hangarErrors = [];
+window.addEventListener('error', (e) => window.__hangarErrors.push(String(e.message)));
+window.addEventListener('unhandledrejection', (e) => window.__hangarErrors.push('promise: ' + String(e.reason)));
+
+/* --------------------------------------------------------------- helpers */
+
+const $ = (sel) => document.querySelector(sel);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+};
+
+async function api(path, opts) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+    body: opts && opts.body ? JSON.stringify(opts.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+let toastTimer = null;
+function toast(message, bad) {
+  const node = $('#toast');
+  node.textContent = message;
+  node.className = bad ? 'bad' : '';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => node.classList.add('hidden'), bad ? 6000 : 2600);
+}
+
+function humanSize(bytes) {
+  if (!bytes) return '';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let i = 0;
+  let n = bytes;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)}${units[i]}`;
+}
+
+function tildePath(p) {
+  const home = state.home;
+  return home && p && p.startsWith(home) ? '~' + p.slice(home.length) : p || '';
+}
+
+function parentRel(rel) {
+  if (!rel || rel === '.' || rel === '') return '.';
+  return rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '.';
+}
+
+const ANSI = {
+  red: '#e06c75', green: '#4ec9a4', yellow: '#e0a458', magenta: '#c678dd', cyan: '#56b6c2',
+  brightRed: '#ef8b93', brightGreen: '#77dcbb', brightYellow: '#f0c07a',
+  brightMagenta: '#d79bea', brightCyan: '#7ecfd9',
+};
+
+// Terminal colours per theme — xterm takes a JS object, so it can't read the
+// CSS variables and needs its own copy that stays in sync.
+const TERM_THEMES = {
+  slate: {
+    background: '#14161b', foreground: '#d7dce5', cursor: '#6aa9ff', selectionBackground: '#2f3a4d',
+    black: '#20242c', blue: '#6aa9ff', white: '#c6ccd6',
+    brightBlack: '#5a626f', brightBlue: '#8dbcff', brightWhite: '#f0f3f8', ...ANSI,
+  },
+  grey: {
+    background: '#1a1a1c', foreground: '#dcdcdf', cursor: '#a7b0bd', selectionBackground: '#3a3b3f',
+    black: '#2a2b2e', blue: '#9aa7bd', white: '#c4c5c9',
+    brightBlack: '#63646a', brightBlue: '#b6c0d0', brightWhite: '#eeeef0', ...ANSI,
+  },
+  light: {
+    background: '#f4f5f5', foreground: '#23262b', cursor: '#3f74c4', selectionBackground: '#c9dcf6',
+    black: '#3a3d42', blue: '#3f74c4', white: '#4a4d52',
+    brightBlack: '#8b919a', brightBlue: '#2f66bd', brightWhite: '#23262b',
+    red: '#c24a52', green: '#2f9c7a', yellow: '#b9791f', magenta: '#9a52c6', cyan: '#2f8fa0',
+    brightRed: '#d05a62', brightGreen: '#37a888', brightYellow: '#c98a2f',
+    brightMagenta: '#a962d6', brightCyan: '#3f9fb0',
+  },
+};
+
+const THEMES = [
+  { id: 'slate', label: 'Slate (blue)' },
+  { id: 'grey', label: 'Grey' },
+  { id: 'glass', label: 'Glass (futuristic)' },
+  { id: 'midnight', label: 'Midnight' },
+  { id: 'nord', label: 'Nord' },
+  { id: 'dracula', label: 'Dracula' },
+  { id: 'solarized', label: 'Solarized Dark' },
+  { id: 'gruvbox', label: 'Gruvbox' },
+  { id: 'forest', label: 'Forest' },
+  { id: 'rose', label: 'Rose' },
+  { id: 'mono', label: 'Mono' },
+  { id: 'coffee', label: 'Coffee' },
+  { id: 'paper', label: 'Solarized Light' },
+  { id: 'light', label: 'Light grey' },
+];
+
+/**
+ * For themes without a hand-tuned terminal palette, derive one from the CSS
+ * variables now in effect — keeps the terminal in step with any theme.
+ */
+function derivedTermTheme() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (name, fallback) => (cs.getPropertyValue(name) || '').trim() || fallback;
+  const fg = v('--text', '#d7dce5');
+  return {
+    background: v('--term-bg', '#14161b'),
+    foreground: fg,
+    cursor: v('--accent', '#6aa9ff'),
+    selectionBackground: v('--panel-2', '#2f3a4d'),
+    black: v('--bg-sink', '#20242c'), blue: v('--accent', '#6aa9ff'), white: v('--muted', '#c6ccd6'),
+    brightBlack: v('--dim', '#5a626f'), brightBlue: v('--accent', '#8dbcff'), brightWhite: fg,
+    red: v('--bad', '#e06c75'), green: v('--good', '#4ec9a4'), yellow: v('--warn', '#e0a458'),
+    magenta: '#c678dd', cyan: '#56b6c2',
+    brightRed: v('--bad', '#ef8b93'), brightGreen: v('--good', '#77dcbb'), brightYellow: v('--warn', '#f0c07a'),
+    brightMagenta: '#d79bea', brightCyan: '#7ecfd9',
+  };
+}
+
+function currentThemeId() {
+  return localStorage.getItem('hangar.theme') || 'slate';
+}
+
+function termTheme() {
+  return TERM_THEMES[currentThemeId()] || derivedTermTheme();
+}
+
+function applyTheme(id) {
+  const theme = THEMES.some((t) => t.id === id) ? id : 'slate';
+  localStorage.setItem('hangar.theme', theme);
+  // 'slate' is the bare :root default, so it carries no attribute.
+  if (theme === 'slate') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.dataset.theme = theme;
+  // Re-colour every live terminal.
+  const t = termTheme();
+  for (const entry of state.terms.values()) {
+    try { entry.term.options.theme = t; } catch (_) {}
+  }
+}
+
+const ICONS = {
+  code: 'm9 18-6-6 6-6M15 6l6 6-6 6',
+  terminal: 'm4 17 6-5-6-5M12 19h8',
+  claude: 'M12 2.5 14 9l6.5 3-6.5 3-2 6.5-2-6.5L3.5 12 10 9z',
+  run: 'M7 4.5 19 12 7 19.5z',
+  deploy: 'M12 20V6m0 0-5.5 5.5M12 6l5.5 5.5M5 21h14',
+  git: 'M6.5 20.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M6.5 15.5v-7M6.5 8.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M17.5 11.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5M17.5 11.5c0 4.5-5 3-5 6.5',
+  files: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+  todo: 'm3 7 2.5 2.5L10 5M3 17l2.5 2.5L10 15M13 8h8M13 18h8',
+  cpanel: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M3.5 12h17M12 3c2.6 2.8 2.6 15.2 0 18M12 3c-2.6 2.8-2.6 15.2 0 18',
+  ftp: 'M7 20V5m0 0L3.5 8.5M7 5l3.5 3.5M17 4v15m0 0 3.5-3.5M17 19l-3.5-3.5',
+  settings: 'M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4M19.3 12c0-.5-.06-1-.16-1.46l2-1.55-2-3.46-2.36.95a7.4 7.4 0 0 0-2.53-1.46L13.9 2.5h-4l-.35 2.52a7.4 7.4 0 0 0-2.53 1.46L4.66 5.53l-2 3.46 2 1.55a7.6 7.6 0 0 0 0 2.92l-2 1.55 2 3.46 2.36-.95a7.4 7.4 0 0 0 2.53 1.46l.35 2.52h4l.35-2.52a7.4 7.4 0 0 0 2.53-1.46l2.36.95 2-3.46-2-1.55c.1-.47.16-.96.16-1.46Z',
+};
+
+const TABS = [
+  { id: 'code', label: 'Editor' },
+  { id: 'terminal', label: 'Terminal' },
+  { id: 'claude', label: 'Claude' },
+  { id: 'run', label: 'Run' },
+  { id: 'git', label: 'Git' },
+  { id: 'deploy', label: 'Deploy' },
+  { id: 'files', label: 'Files' },
+  { id: 'todo', label: 'Todo' },
+  { id: 'cpanel', label: 'cPanel' },
+  { id: 'ftp', label: 'FTP' },
+  { id: 'settings', label: 'Settings' },
+];
+
+/** Tabs the current project actually needs, decided by what's on disk. */
+function tabsFor(projectId) {
+  const meta = state.meta[projectId];
+  if (!meta) return TABS.map((t) => t.id);
+  return TABS.filter((t) => meta.tabs[t.id]).map((t) => t.id);
+}
+
+function tabVisible(tabId) {
+  return tabsFor(state.activeId).includes(tabId);
+}
+
+function svgIcon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.7');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', ICONS[name] || '');
+  svg.appendChild(path);
+  return svg;
+}
+
+/* --------------------------------------------------------------- state */
+
+const state = {
+  projects: [],
+  claude: { models: [], versions: [] },
+  codeServer: null,
+  sessions: {},
+  todoCounts: {},
+  ftpSaved: {},
+  home: '',
+  devRoot: '',
+  activeId: null,
+  activeTab: 'code',
+  split: localStorage.getItem('hangar.split') === '1',
+  slotA: localStorage.getItem('hangar.slotA') || 'code',
+  slotB: localStorage.getItem('hangar.slotB') || 'terminal',
+  focusedSlot: 'a',
+  splitPos: Number(localStorage.getItem('hangar.splitPos')) || 55,
+  filter: '',
+  collapsed: localStorage.getItem('hangar.collapsed') === '1',
+  terms: new Map(),
+  codeHosts: new Map(),
+  cpanelHosts: new Map(),
+  files: { rel: '.', hidden: false },
+  todo: { items: [], showDone: true },
+  clips: { items: [], collapsed: localStorage.getItem('hangar.clipsCollapsed') === '1' },
+  clipCounts: {},
+  profiles: { active: 'default', profiles: [] },
+  meta: {},
+  git: { status: null, selected: null, staged: false },
+  run: { tasks: [], activeId: null },
+  deploy: { jobId: null, timer: null },
+  cpanel: { activeIndex: 0 },
+  ftp: { localRel: '.', remoteRel: '.', localSel: new Set(), remoteSel: new Set(), localItems: [], remoteItems: [], busy: false },
+};
+
+/* --------------------------------------------------------------- boot */
+
+async function boot() {
+  applyTheme(currentThemeId());
+  renderTabBar();
+  await refreshState();
+  wireUi();
+  applyCollapsed();
+  applySplit();
+
+  const remembered = localStorage.getItem('hangar.activeId');
+  if (remembered && state.projects.some((p) => p.id === remembered)) selectProject(remembered);
+  else if (state.projects.length) selectProject(state.projects[0].id);
+  else renderEmpty();
+
+  setInterval(pollBackground, 4000);
+}
+
+async function refreshState() {
+  const data = await api('/api/state');
+  state.projects = data.projects;
+  state.claude = data.claude;
+  state.codeServer = data.codeServer;
+  state.home = data.home;
+  state.devRoot = data.devRoot;
+  state.configFile = data.configFile;
+  state.sessions = data.sessions || {};
+  state.meta = data.meta || {};
+  state.todoCounts = data.todoCounts || {};
+  state.clipCounts = data.clipCounts || {};
+  state.profiles = data.profiles || { active: 'default', profiles: [] };
+  renderProfileButton();
+  state.ftpSaved = data.ftpSaved || {};
+  renderSidebar();
+  renderCodeServerPill();
+  fillClaudeSelectors();
+}
+
+async function pollBackground() {
+  try {
+    const was = state.codeServer && state.codeServer.state;
+    state.codeServer = await api('/api/codeserver');
+    if (state.codeServer.state !== was) {
+      renderCodeServerPill();
+      if (state.codeServer.state === 'running') refreshCodeHost(state.activeId, true);
+    }
+  } catch (_) {}
+}
+
+/* --------------------------------------------------------------- chrome */
+
+function renderTabBar() {
+  const bar = $('#tabs');
+  bar.innerHTML = '';
+  const allowed = tabsFor(state.activeId);
+  for (const tab of TABS.filter((t) => allowed.includes(t.id))) {
+    const btn = el('button', 'tab');
+    btn.dataset.tab = tab.id;
+    btn.title = tab.label;
+    btn.appendChild(svgIcon(tab.id));
+    btn.appendChild(el('span', 'tab-label', tab.label));
+    // Alt-click sends a tab to the other pane without moving the focus.
+    btn.onclick = (e) => showTab(tab.id, e.altKey ? otherSlot() : state.focusedSlot);
+    bar.appendChild(btn);
+  }
+}
+
+function otherSlot() {
+  return state.focusedSlot === 'a' ? 'b' : 'a';
+}
+
+function slotTab(slot) {
+  return slot === 'a' ? state.slotA : state.slotB;
+}
+
+function setSlotTab(slot, tabId) {
+  if (slot === 'a') state.slotA = tabId;
+  else state.slotB = tabId;
+  localStorage.setItem('hangar.slotA', state.slotA);
+  localStorage.setItem('hangar.slotB', state.slotB);
+}
+
+function applySplit() {
+  const panes = $('#panes');
+  panes.classList.toggle('split', state.split);
+  panes.style.setProperty('--split', state.splitPos + '%');
+  $('#split-divider').classList.toggle('hidden', !state.split);
+  $('#btn-swap').classList.toggle('hidden', !state.split);
+  $('#btn-split').style.color = state.split ? 'var(--accent)' : '';
+  refitTerminals();
+}
+
+function refitTerminals() {
+  setTimeout(() => {
+    for (const entry of state.terms.values()) {
+      if (entry.host.classList.contains('active')) {
+        try {
+          entry.fit.fit();
+          if (entry.ws.readyState === 1) {
+            entry.ws.send(JSON.stringify({ type: 'resize', cols: entry.term.cols, rows: entry.term.rows }));
+          }
+        } catch (_) {}
+      }
+    }
+  }, 60);
+}
+
+function toggleSplit() {
+  state.split = !state.split;
+  localStorage.setItem('hangar.split', state.split ? '1' : '0');
+  if (state.split && state.slotB === state.slotA) {
+    setSlotTab('b', TABS.find((t) => t.id !== state.slotA).id);
+  }
+  applySplit();
+  showTab(slotTab(state.focusedSlot), state.focusedSlot);
+}
+
+function swapSlots() {
+  const a = state.slotA;
+  setSlotTab('a', state.slotB);
+  setSlotTab('b', a);
+  showTab(slotTab(state.focusedSlot), state.focusedSlot);
+}
+
+/** Small status dots on the tab icons: live sessions, open todos. */
+function renderTabDots() {
+  const p = activeProject();
+  document.querySelectorAll('.tab .tab-dot').forEach((d) => d.remove());
+  if (!p) return;
+
+  const add = (tabId, cls) => {
+    const btn = document.querySelector(`.tab[data-tab="${tabId}"]`);
+    if (btn && !btn.querySelector('.tab-dot')) btn.appendChild(el('span', 'tab-dot ' + cls));
+  };
+  if (sessionLive(p.id, 'terminal')) add('terminal', '');
+  if (sessionLive(p.id, 'claude')) add('claude', 'claude');
+  const counts = state.todoCounts[p.id];
+  if (counts && counts.open > 0) add('todo', 'warn');
+  if ((state.run.tasks || []).some((t) => t.running)) add('run', '');
+  if (state.git.status && state.git.status.files.length) add('git', 'warn');
+}
+
+function applyCollapsed() {
+  $('#app').classList.toggle('collapsed', state.collapsed);
+  $('#btn-collapse').textContent = state.collapsed ? '»' : '«';
+  for (const entry of state.terms.values()) {
+    setTimeout(() => { try { entry.fit.fit(); } catch (_) {} }, 160);
+  }
+}
+
+function sessionLive(projectId, kind) {
+  const key = `${projectId}:${kind}`;
+  const local = state.terms.get(key);
+  if (local) return !local.exited;
+  const remote = state.sessions && state.sessions[key];
+  return !!(remote && remote.alive);
+}
+
+function renderSidebar() {
+  const list = $('#project-list');
+  list.innerHTML = '';
+  const needle = state.filter.toLowerCase();
+  const shown = state.projects.filter((p) => !needle || p.name.toLowerCase().includes(needle));
+
+  if (!shown.length) {
+    list.appendChild(el('div', 'preview-empty', state.projects.length ? 'No match' : 'No projects'));
+    return;
+  }
+
+  for (const p of shown) {
+    const row = el('div', 'project-item' + (p.id === state.activeId ? ' active' : ''));
+    row.appendChild(el('span', 'p-initial', p.name.slice(0, 2).toUpperCase()));
+    row.appendChild(el('span', 'p-name', p.name));
+
+    const counts = state.todoCounts[p.id];
+    if (counts && counts.open > 0) {
+      row.appendChild(el('span', 'p-badge has', String(counts.open)));
+    }
+
+    const dots = el('div', 'p-dots');
+    dots.appendChild(el('span', 'dot term' + (sessionLive(p.id, 'terminal') ? ' on' : '')));
+    dots.appendChild(el('span', 'dot claude' + (sessionLive(p.id, 'claude') ? ' on' : '')));
+    row.appendChild(dots);
+
+    row.title = `${p.name} — ${tildePath(p.path)}`;
+    row.onclick = () => selectProject(p.id);
+    row.oncontextmenu = (e) => { e.preventDefault(); selectProject(p.id); showTab('settings'); };
+    list.appendChild(row);
+  }
+  renderTabDots();
+}
+
+function renderCodeServerPill() {
+  const pill = $('#cs-status');
+  const cs = state.codeServer || {};
+  pill.className = 'pill ' + (cs.state === 'running' ? 'ok' : cs.state === 'stopped' ? '' : 'bad');
+  pill.textContent = state.collapsed ? 'cs' : 'code-server: ' + (cs.state || '?');
+  pill.title = cs.error || cs.url || '';
+  pill.style.cursor = cs.state === 'running' ? 'default' : 'pointer';
+  pill.onclick = async () => {
+    if (cs.state === 'running') return;
+    pill.textContent = 'starting…';
+    state.codeServer = await api('/api/codeserver/start', { method: 'POST' });
+    renderCodeServerPill();
+    if (state.codeServer.state === 'running') refreshCodeHost(state.activeId, true);
+  };
+}
+
+/* --------------------------------------------------------------- project + tabs */
+
+function activeProject() {
+  return state.projects.find((p) => p.id === state.activeId) || null;
+}
+
+function selectProject(id) {
+  state.activeId = id;
+  localStorage.setItem('hangar.activeId', id);
+  const p = activeProject();
+  $('#empty-state').classList.remove('active');
+  $('#crumb-name').textContent = p ? p.name : 'No project';
+  $('#crumb-name').title = p ? tildePath(p.path) : '';
+
+  state.files.rel = '.';
+  state.ftp = { localRel: '.', remoteRel: '.', localSel: new Set(), remoteSel: new Set(), localItems: [], remoteItems: [], busy: false };
+  state.cpanel.activeIndex = 0;
+  state.git = { status: null, selected: null, staged: false };
+  state.run = { tasks: [], activeId: null };
+
+  // The tab set changes per project; fall back to the editor if a slot points
+  // at a tab this project doesn't have.
+  renderTabBar();
+  const allowed = tabsFor(id);
+  if (!allowed.includes(state.slotA)) setSlotTab('a', 'code');
+  if (state.split && !allowed.includes(state.slotB)) {
+    setSlotTab('b', allowed.find((t) => t !== state.slotA) || 'terminal');
+  }
+
+  renderSidebar();
+  loadClaudePrefs();
+  loadClips();
+  showTab(slotTab(state.focusedSlot), state.focusedSlot, true);
+}
+
+function renderEmpty() {
+  $('#empty-state').classList.add('active');
+  document.querySelectorAll('.pane').forEach((n) => n.classList.remove('active'));
+}
+
+function showTab(tab, slot, force) {
+  const p = activeProject();
+  state.activeTab = tab;
+  if (!p) return renderEmpty();
+
+  const target = state.split ? (slot || state.focusedSlot) : 'a';
+  const before = { a: state.slotA, b: state.slotB };
+
+  if (state.split) {
+    const other = target === 'a' ? 'b' : 'a';
+    // The same tab can't live in both panes — asking for it just swaps them.
+    if (slotTab(other) === tab) setSlotTab(other, slotTab(target));
+  }
+  setSlotTab(target, tab);
+  state.focusedSlot = target;
+
+  renderPanes();
+
+  if (force || before.a !== state.slotA) activateTab(state.slotA);
+  if (state.split && (force || before.b !== state.slotB)) activateTab(state.slotB);
+}
+
+/** Loads whatever the tab needs. Safe to call again; cheap when already warm. */
+function activateTab(tab) {
+  const p = activeProject();
+  if (!p) return;
+  if (tab === 'code') refreshCodeHost(p.id);
+  if (tab === 'terminal') ensureTerminal(p, 'terminal');
+  if (tab === 'claude') showClaudePane(p);
+  if (tab === 'run') loadRunTasks();
+  if (tab === 'git') loadGitStatus();
+  if (tab === 'deploy') showDeploy(p);
+  if (tab === 'files') loadFiles(state.files.rel);
+  if (tab === 'todo') loadTodos();
+  if (tab === 'cpanel') showCpanel(p);
+  if (tab === 'ftp') showFtp(p);
+  if (tab === 'settings') renderSettings();
+  refitTerminals();
+}
+
+function renderPanes() {
+  $('#empty-state').classList.remove('active');
+  const a = state.slotA;
+  const b = state.split ? state.slotB : null;
+
+  document.querySelectorAll('.pane').forEach((n) => {
+    const id = n.dataset.pane;
+    const isA = id === a;
+    const isB = !!b && id === b;
+    n.classList.remove('slot-a', 'slot-b', 'focused');
+    n.classList.toggle('active', isA || isB);
+    if (isA) n.classList.add('slot-a');
+    if (isB) n.classList.add('slot-b');
+    if (state.split && ((state.focusedSlot === 'a' && isA) || (state.focusedSlot === 'b' && isB))) {
+      n.classList.add('focused');
+    }
+  });
+
+  document.querySelectorAll('.tab').forEach((btn) => {
+    const id = btn.dataset.tab;
+    const isA = id === a;
+    const isB = !!b && id === b;
+    btn.querySelectorAll('.tab-slot').forEach((s) => s.remove());
+    btn.classList.toggle('active', isA || isB);
+    btn.classList.toggle('focused', state.split && ((state.focusedSlot === 'a' && isA) || (state.focusedSlot === 'b' && isB)));
+    if (state.split && (isA || isB)) btn.appendChild(el('span', 'tab-slot', isA ? 'A' : 'B'));
+  });
+
+  renderTabDots();
+}
+
+/* --------------------------------------------------------------- editor */
+
+function refreshCodeHost(projectId, force) {
+  const p = state.projects.find((x) => x.id === projectId);
+  const stack = $('#code-hosts');
+  if (!p) return;
+
+  const cs = state.codeServer || {};
+  stack.querySelectorAll('.host').forEach((h) => h.classList.remove('active'));
+
+  if (cs.state !== 'running') {
+    let notice = stack.querySelector('.cs-notice');
+    if (!notice) {
+      notice = el('div', 'host cs-notice');
+      const box = el('div', 'empty active');
+      box.appendChild(el('h1', null, 'Editor not running'));
+      const msg = el('p', null, cs.error || 'code-server has not started yet.');
+      box.appendChild(msg);
+      const btn = el('button', 'primary-btn', 'Start code-server');
+      btn.onclick = async () => {
+        msg.textContent = 'Starting…';
+        state.codeServer = await api('/api/codeserver/start', { method: 'POST' });
+        renderCodeServerPill();
+        refreshCodeHost(projectId, true);
+      };
+      box.appendChild(btn);
+      notice.appendChild(box);
+      stack.appendChild(notice);
+    }
+    notice.classList.add('active');
+    return;
+  }
+
+  const notice = stack.querySelector('.cs-notice');
+  if (notice) notice.remove();
+
+  let host = state.codeHosts.get(p.id);
+  if (host && force) {
+    host.remove();
+    state.codeHosts.delete(p.id);
+    host = null;
+  }
+  if (!host) {
+    host = el('div', 'host');
+    const frame = document.createElement('iframe');
+    frame.src = `${cs.url}?folder=${encodeURIComponent(p.path)}`;
+    frame.allow = 'clipboard-read; clipboard-write';
+    host.appendChild(frame);
+    stack.appendChild(host);
+    state.codeHosts.set(p.id, host);
+  }
+  host.classList.add('active');
+}
+
+/* --------------------------------------------------------------- terminals */
+
+function termKey(id, kind) { return `${id}:${kind}`; }
+
+function ensureTerminal(project, kind, launch, restart) {
+  const key = termKey(project.id, kind);
+  const stack = $(kind === 'claude' ? '#claude-hosts' : '#terminal-hosts');
+  stack.querySelectorAll('.host').forEach((h) => h.classList.remove('active'));
+
+  let entry = state.terms.get(key);
+  if (entry && !restart) {
+    entry.host.classList.add('active');
+    requestAnimationFrame(() => { entry.fit.fit(); entry.term.focus(); });
+    return entry;
+  }
+  if (entry && restart) {
+    try { entry.ws.close(); } catch (_) {}
+    entry.term.dispose();
+    entry.host.remove();
+    state.terms.delete(key);
+  }
+
+  const host = el('div', 'host term-host active');
+  stack.appendChild(host);
+
+  const term = new Terminal({
+    theme: termTheme(),
+    fontFamily: '"SF Mono", ui-monospace, Menlo, monospace',
+    fontSize: 12.5,
+    lineHeight: 1.25,
+    cursorBlink: true,
+    scrollback: 10000,
+    allowProposedApi: true,
+    allowTransparency: true, // lets the Glass theme's translucent term bg show
+    // Left false so Option+e still types é/à/œ; turning it on hijacks Option
+    // for Meta and breaks accented input.
+    macOptionIsMeta: false,
+    rightClickSelectsWord: true,
+  });
+  const fit = new FitAddon.FitAddon();
+  term.loadAddon(fit);
+  try { term.loadAddon(new WebLinksAddon.WebLinksAddon()); } catch (_) {}
+  term.open(host);
+  fit.fit();
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws?project=${encodeURIComponent(project.id)}&kind=${kind}`);
+
+  entry = { term, fit, ws, host, kind, projectId: project.id };
+  state.terms.set(key, entry);
+
+  ws.onopen = () => ws.send(JSON.stringify({
+    type: 'attach', cols: term.cols, rows: term.rows, launch, restart: !!restart,
+  }));
+
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(ev.data);
+    if (msg.type === 'attached') {
+      if (msg.replay) term.write(msg.replay);
+      renderSidebar();
+      syncClaudeBar();
+    } else if (msg.type === 'data') {
+      term.write(msg.data);
+    } else if (msg.type === 'exit') {
+      term.writeln(`\r\n\x1b[90m[process exited${msg.exitCode != null ? ' — code ' + msg.exitCode : ''}]\x1b[0m`);
+      entry.exited = true;
+      renderSidebar();
+      syncClaudeBar();
+    } else if (msg.type === 'error') {
+      term.writeln(`\r\n\x1b[31m${msg.message}\x1b[0m`);
+    }
+  };
+
+  ws.onclose = () => { entry.closed = true; };
+  term.onData((data) => { if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'input', data })); });
+
+  const ro = new ResizeObserver(() => {
+    if (!host.classList.contains('active')) return;
+    try {
+      fit.fit();
+      if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+    } catch (_) {}
+  });
+  ro.observe(host);
+
+  requestAnimationFrame(() => { fit.fit(); term.focus(); });
+  renderSidebar();
+  return entry;
+}
+
+/* --------------------------------------------------------------- claude */
+
+function fillClaudeSelectors() {
+  const modelSel = $('#claude-model');
+  const verSel = $('#claude-version');
+  const effortSel = $('#claude-effort');
+  if (modelSel.options.length && verSel.options.length && effortSel.options.length) return;
+  modelSel.innerHTML = '';
+  verSel.innerHTML = '';
+  effortSel.innerHTML = '';
+  for (const m of state.claude.models || []) modelSel.appendChild(new Option(m.label, m.id));
+  for (const v of state.claude.versions || []) verSel.appendChild(new Option(v.label, v.id));
+  for (const e of state.claude.efforts || []) effortSel.appendChild(new Option(e.label, e.id));
+}
+
+function loadClaudePrefs() {
+  const p = activeProject();
+  if (!p) return;
+  const c = p.claude || {};
+  $('#claude-model').value = c.model || 'default';
+  $('#claude-model-custom').value = c.customModel || '';
+  $('#claude-model-custom').classList.toggle('hidden', $('#claude-model').value !== 'custom');
+  $('#claude-effort').value = c.effort || 'default';
+  $('#claude-version').value = c.version || 'installed';
+  $('#claude-custom').value = c.customVersion || '';
+  $('#claude-custom').classList.toggle('hidden', $('#claude-version').value !== 'custom');
+  $('#claude-resume').checked = !!c.resume;
+}
+
+function showClaudePane(project) {
+  const stack = $('#claude-hosts');
+  stack.querySelectorAll('.host').forEach((h) => h.classList.remove('active'));
+  if (state.terms.get(termKey(project.id, 'claude')) || sessionLive(project.id, 'claude')) {
+    hideClaudeHint();
+    ensureTerminal(project, 'claude');
+  } else {
+    showClaudeHint();
+  }
+  syncClaudeBar();
+}
+
+function showClaudeHint() {
+  const stack = $('#claude-hosts');
+  let hint = stack.querySelector('.claude-hint');
+  if (!hint) {
+    hint = el('div', 'host claude-hint');
+    const box = el('div', 'empty active');
+    box.appendChild(el('h1', null, 'Claude is not running here'));
+    box.appendChild(el('p', null, 'Pick a model and version above, then press Start. The session keeps running while you work in other projects.'));
+    hint.appendChild(box);
+    stack.appendChild(hint);
+  }
+  hint.classList.add('active');
+}
+
+function hideClaudeHint() {
+  const hint = $('#claude-hosts').querySelector('.claude-hint');
+  if (hint) hint.classList.remove('active');
+}
+
+function syncClaudeBar() {
+  const p = activeProject();
+  if (!p) return;
+  const entry = state.terms.get(termKey(p.id, 'claude'));
+  const running = (entry && !entry.exited) || (!entry && sessionLive(p.id, 'claude'));
+  const badge = $('#claude-running');
+  badge.classList.toggle('hidden', !running);
+  if (running) {
+    const c = p.claude || {};
+    badge.textContent = `running · ${c.model || 'default'}${c.version && c.version !== 'installed' ? ' · ' + c.version : ''}`;
+    badge.className = 'pill ok';
+  }
+  $('#claude-start').textContent = running ? 'Focus' : 'Start';
+  renderTabDots();
+}
+
+function currentLaunch() {
+  const p = activeProject();
+  return {
+    model: $('#claude-model').value,
+    customModel: $('#claude-model-custom').value.trim(),
+    effort: $('#claude-effort').value,
+    version: $('#claude-version').value,
+    customVersion: $('#claude-custom').value.trim(),
+    resume: $('#claude-resume').checked,
+    // Set in Settings; carried through so the launcher bar doesn't drop them.
+    permissionMode: (p && p.claude && p.claude.permissionMode) || 'default',
+    extraArgs: (p && p.claude && p.claude.extraArgs) || '',
+  };
+}
+
+async function persistClaudePrefs() {
+  const p = activeProject();
+  if (!p) return;
+  p.claude = currentLaunch();
+  await api('/api/projects', { method: 'POST', body: { projects: state.projects } });
+}
+
+async function startClaude(restart) {
+  const p = activeProject();
+  if (!p) return;
+  await persistClaudePrefs();
+  const entry = state.terms.get(termKey(p.id, 'claude'));
+  if (entry && !entry.exited && !restart) {
+    entry.host.classList.add('active');
+    entry.term.focus();
+    return;
+  }
+  hideClaudeHint();
+  ensureTerminal(p, 'claude', currentLaunch(), true);
+  syncClaudeBar();
+}
+
+/* --------------------------------------------------------------- files */
+
+async function loadFiles(rel) {
+  const p = activeProject();
+  if (!p) return;
+  state.files.rel = rel || '.';
+  const list = $('#file-list');
+  list.innerHTML = '';
+  let data;
+  try {
+    data = await api(`/api/files?id=${encodeURIComponent(p.id)}&rel=${encodeURIComponent(state.files.rel)}&hidden=${state.files.hidden ? 1 : 0}`);
+  } catch (err) {
+    list.appendChild(el('div', 'preview-empty', err.message));
+    return;
+  }
+  $('#files-crumb').textContent = data.rel || p.name;
+  $('#files-up').disabled = !data.rel;
+
+  for (const item of data.items) {
+    const row = el('div', 'file-row' + (item.dir ? ' is-dir' : '') + (item.skip ? ' skip' : ''));
+    row.appendChild(el('span', 'fname', (item.dir ? '📁 ' : '📄 ') + item.name));
+    if (!item.dir) row.appendChild(el('span', 'fsize', humanSize(item.size)));
+    row.onclick = () => {
+      if (item.dir) return loadFiles(item.rel);
+      list.querySelectorAll('.file-row').forEach((r) => r.classList.remove('active'));
+      row.classList.add('active');
+      previewFile(item);
+    };
+    row.ondblclick = () => api('/api/reveal', { method: 'POST', body: { id: p.id, rel: item.rel } });
+    list.appendChild(row);
+  }
+}
+
+async function previewFile(item) {
+  const p = activeProject();
+  const box = $('#file-preview');
+  box.innerHTML = '';
+  const head = el('div', 'preview-head');
+  head.appendChild(el('strong', null, item.name));
+  head.appendChild(el('span', null, humanSize(item.size)));
+  const revealBtn = el('button', 'ghost-btn', 'Reveal');
+  revealBtn.onclick = () => api('/api/reveal', { method: 'POST', body: { id: p.id, rel: item.rel } });
+  head.appendChild(revealBtn);
+  box.appendChild(head);
+
+  try {
+    const data = await api(`/api/file?id=${encodeURIComponent(p.id)}&rel=${encodeURIComponent(item.rel)}`);
+    if (data.tooLarge) box.appendChild(el('div', 'preview-note', `File is ${humanSize(data.size)} — too large to preview.`));
+    else if (data.binary) box.appendChild(el('div', 'preview-note', 'Binary file.'));
+    else box.appendChild(el('pre', null, data.content));
+  } catch (err) {
+    box.appendChild(el('div', 'preview-note', err.message));
+  }
+}
+
+/* --------------------------------------------------------------- todo */
+
+async function loadTodos() {
+  const p = activeProject();
+  if (!p) return;
+  try {
+    const data = await api(`/api/todos?id=${encodeURIComponent(p.id)}`);
+    state.todo.items = data.items;
+    renderTodos();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderTodos() {
+  const p = activeProject();
+  const list = $('#todo-list');
+  list.innerHTML = '';
+  const items = state.todo.items;
+  const open = items.filter((t) => !t.done).length;
+
+  state.todoCounts[p.id] = { open, total: items.length };
+  $('#todo-count').textContent = `${open} open · ${items.length} total`;
+  renderSidebar();
+
+  const visible = state.todo.showDone ? items : items.filter((t) => !t.done);
+  if (!visible.length) {
+    list.appendChild(el('div', 'todo-empty', items.length ? 'Nothing left to show.' : 'No tasks yet — add the first one above.'));
+    return;
+  }
+
+  // Starred first, then open before done, otherwise insertion order.
+  const sorted = [...visible].sort((a, b) => {
+    if (a.done !== b.done) return a.done ? 1 : -1;
+    if (a.priority !== b.priority) return a.priority ? -1 : 1;
+    return 0;
+  });
+
+  for (const item of sorted) {
+    const row = el('div', 'todo-row' + (item.done ? ' done' : '') + (item.priority && !item.done ? ' starred' : ''));
+
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = item.done;
+    box.onchange = () => patchTodo(item.id, { done: box.checked });
+    row.appendChild(box);
+
+    const text = el('div', 'todo-text', item.text);
+    text.title = 'Double-click to edit';
+    text.ondblclick = () => {
+      text.contentEditable = 'true';
+      text.focus();
+      document.execCommand('selectAll', false, null);
+    };
+    const commit = () => {
+      text.contentEditable = 'false';
+      const next = text.textContent.trim();
+      if (next && next !== item.text) patchTodo(item.id, { text: next });
+      else text.textContent = item.text;
+    };
+    text.onblur = commit;
+    text.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); text.blur(); }
+      if (e.key === 'Escape') { text.textContent = item.text; text.blur(); }
+    };
+    row.appendChild(text);
+
+    if (item.createdAt) {
+      const d = new Date(item.createdAt);
+      row.appendChild(el('span', 'todo-date', `${d.getMonth() + 1}/${d.getDate()}`));
+    }
+
+    const star = el('button', 'todo-star' + (item.priority ? ' on' : ''), item.priority ? '★' : '☆');
+    star.title = 'Priority';
+    star.onclick = () => patchTodo(item.id, { priority: !item.priority });
+    row.appendChild(star);
+
+    const del = el('button', 'todo-del', '✕');
+    del.title = 'Delete';
+    del.onclick = async () => {
+      const data = await api(`/api/todos/${item.id}?id=${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+      state.todo.items = data.items;
+      renderTodos();
+    };
+    row.appendChild(del);
+
+    list.appendChild(row);
+  }
+  renderTabDots();
+}
+
+async function patchTodo(todoId, patch) {
+  const p = activeProject();
+  try {
+    const data = await api(`/api/todos/${todoId}`, { method: 'PATCH', body: { id: p.id, ...patch } });
+    state.todo.items = data.items;
+    renderTodos();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function addTodo() {
+  const p = activeProject();
+  const input = $('#todo-input');
+  const text = input.value.trim();
+  if (!p || !text) return;
+  try {
+    const data = await api('/api/todos', { method: 'POST', body: { id: p.id, text } });
+    state.todo.items = data.items;
+    input.value = '';
+    renderTodos();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/* --------------------------------------------------------------- run */
+
+async function loadRunTasks() {
+  const p = activeProject();
+  if (!p) return;
+  try {
+    const data = await api(`/api/run/tasks?id=${encodeURIComponent(p.id)}`);
+    state.run.tasks = data.tasks;
+    if (!state.run.activeId || !data.tasks.some((t) => t.id === state.run.activeId)) {
+      const running = data.tasks.find((t) => t.running);
+      state.run.activeId = (running || data.tasks[0] || {}).id || null;
+    }
+    renderRunBar();
+    showRunTask();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function activeRunTask() {
+  return state.run.tasks.find((t) => t.id === state.run.activeId) || null;
+}
+
+function renderRunBar() {
+  const strip = $('#run-tasks');
+  strip.innerHTML = '';
+  for (const task of state.run.tasks) {
+    const btn = el('button', 'subtab' + (task.id === state.run.activeId ? ' active' : ''));
+    btn.appendChild(document.createTextNode(task.label));
+    if (task.running) btn.appendChild(el('span', 'st-dot'));
+    btn.title = task.command;
+    btn.onclick = () => {
+      state.run.activeId = task.id;
+      renderRunBar();
+      showRunTask();
+    };
+    strip.appendChild(btn);
+  }
+
+  const task = activeRunTask();
+  const url = task && task.url;
+  $('#run-url').classList.toggle('hidden', !url);
+  $('#run-open').classList.toggle('hidden', !url);
+  if (url) $('#run-url').textContent = url;
+  $('#run-start').textContent = task && task.running ? 'Restart' : 'Start';
+  $('#run-stop').disabled = !(task && task.running);
+}
+
+function showRunTask() {
+  const p = activeProject();
+  const task = activeRunTask();
+  const stack = $('#run-hosts');
+  stack.querySelectorAll('.host').forEach((h) => h.classList.remove('active'));
+
+  if (!task) {
+    let hint = stack.querySelector('.run-hint');
+    if (!hint) {
+      hint = el('div', 'host run-hint');
+      const box = el('div', 'empty active');
+      box.appendChild(el('h1', null, 'Nothing to run here'));
+      box.appendChild(el('p', null, 'No package.json scripts, artisan or compose file was found. Add your own command in Settings → Run commands.'));
+      hint.appendChild(box);
+      stack.appendChild(hint);
+    }
+    hint.classList.add('active');
+    return;
+  }
+  const hint = stack.querySelector('.run-hint');
+  if (hint) hint.classList.remove('active');
+
+  const kind = `run:${task.id}`;
+  const existing = state.terms.get(termKey(p.id, kind));
+  if (existing) {
+    existing.host.classList.add('active');
+    requestAnimationFrame(() => { existing.fit.fit(); });
+  } else if (task.running) {
+    ensureTerminal(p, kind);
+  } else {
+    let idle = stack.querySelector('.run-idle');
+    if (!idle) {
+      idle = el('div', 'host run-idle');
+      const box = el('div', 'empty active');
+      box.appendChild(el('h1', null, 'Not running'));
+      box.appendChild(el('p', null, 'Press Start to run this command. It keeps going while you work elsewhere.'));
+      idle.appendChild(box);
+      stack.appendChild(idle);
+    }
+    idle.classList.add('active');
+  }
+}
+
+async function startRunTask(restart) {
+  const p = activeProject();
+  const task = activeRunTask();
+  if (!p || !task) return;
+  const idle = $('#run-hosts').querySelector('.run-idle');
+  if (idle) idle.classList.remove('active');
+  ensureTerminal(p, `run:${task.id}`, null, !!restart || task.running);
+  setTimeout(loadRunTasks, 1500);
+  setTimeout(loadRunTasks, 5000); // give the server time to announce its URL
+}
+
+async function stopRunTask() {
+  const p = activeProject();
+  const task = activeRunTask();
+  if (!p || !task) return;
+  try {
+    await api('/api/run/stop', { method: 'POST', body: { id: p.id, taskId: task.id } });
+    const entry = state.terms.get(termKey(p.id, `run:${task.id}`));
+    if (entry) {
+      try { entry.ws.close(); } catch (_) {}
+      entry.term.dispose();
+      entry.host.remove();
+      state.terms.delete(termKey(p.id, `run:${task.id}`));
+    }
+    await loadRunTasks();
+    toast('Stopped');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/* --------------------------------------------------------------- deploy */
+
+function deployTargetLabel(p) {
+  const d = p.deploy || {};
+  const type = d.type || (p.ftp && p.ftp.host ? 'ftp' : '');
+  if (type === 'ftp') {
+    const f = p.ftp || {};
+    if (!f.host) return { text: 'FTP not configured', bad: true };
+    const src = d.sourceDir && d.sourceDir !== '.' ? d.sourceDir : './';
+    return { text: `${src} → ${f.protocol}://${f.host}${d.remoteDir && d.remoteDir !== '.' ? '/' + d.remoteDir.replace(/^\//, '') : ''}` };
+  }
+  if (type === 'git') return { text: 'git push' + (d.buildCommand ? ` (after ${d.buildCommand})` : '') };
+  if (type === 'command') return { text: d.command || 'no command set', bad: !d.command };
+  return { text: 'Not configured — set a target in Settings', bad: true };
+}
+
+function showDeploy(project) {
+  const target = deployTargetLabel(project);
+  const pill = $('#deploy-target');
+  pill.textContent = target.text;
+  pill.className = 'pill ' + (target.bad ? 'bad' : 'ok');
+  const isFtp = (project.deploy?.type || (project.ftp?.host ? 'ftp' : '')) === 'ftp';
+  $('#deploy-delete').parentElement.classList.toggle('hidden', !isFtp);
+  loadDeployHistory();
+}
+
+async function loadDeployHistory() {
+  const p = activeProject();
+  if (!p) return;
+  const box = $('#deploy-history');
+  box.innerHTML = '';
+  try {
+    const data = await api(`/api/deploy/history?id=${encodeURIComponent(p.id)}`);
+    if (!data.items.length) {
+      box.appendChild(el('div', null, 'No deploys yet.'));
+      return;
+    }
+    for (const item of data.items.slice(0, 8)) {
+      const row = el('div', 'dh ' + (item.status === 'done' ? 'ok' : item.status === 'failed' ? 'failed' : ''));
+      const when = new Date(item.at);
+      row.appendChild(el('span', null, when.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })));
+      row.appendChild(el('b', null, item.status));
+      row.appendChild(el('span', null, item.type));
+      const s = item.stats || {};
+      row.appendChild(el('span', null, `${s.done || 0} sent${s.skip ? `, ${s.skip} unchanged` : ''}${s.failed ? `, ${s.failed} failed` : ''}${s.deleted ? `, ${s.deleted} deleted` : ''}`));
+      row.appendChild(el('span', null, `${item.seconds}s`));
+      box.appendChild(row);
+    }
+  } catch (err) {
+    box.appendChild(el('div', null, err.message));
+  }
+}
+
+async function startDeploy(dryRun) {
+  const p = activeProject();
+  if (!p) return;
+  const deleteExtra = $('#deploy-delete').checked;
+
+  if (!dryRun) {
+    const target = deployTargetLabel(p);
+    let warning = `Deploy ${p.name}?\n\n${target.text}`;
+    if (deleteExtra) warning += '\n\nRemote files that no longer exist locally WILL BE DELETED.';
+    if (!confirm(warning)) return;
+  }
+
+  $('#deploy-files').innerHTML = '';
+  $('#deploy-log').innerHTML = '';
+  $('#deploy-stats').classList.add('hidden');
+
+  try {
+    const { jobId } = await api('/api/deploy/run', { method: 'POST', body: { id: p.id, dryRun, deleteExtra } });
+    state.deploy.jobId = jobId;
+    $('#deploy-cancel').classList.remove('hidden');
+    $('#deploy-go').disabled = true;
+    $('#deploy-dry').disabled = true;
+    pollDeploy();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function pollDeploy() {
+  const p = activeProject();
+  const jobId = state.deploy.jobId;
+  if (!p || !jobId) return;
+  let job;
+  try {
+    job = await api(`/api/deploy/job?jobId=${encodeURIComponent(jobId)}&id=${encodeURIComponent(p.id)}`);
+  } catch (err) {
+    return toast(err.message, true);
+  }
+  renderDeployJob(job);
+
+  if (job.status === 'running') {
+    state.deploy.timer = setTimeout(pollDeploy, 700);
+  } else {
+    state.deploy.jobId = null;
+    $('#deploy-cancel').classList.add('hidden');
+    $('#deploy-go').disabled = false;
+    $('#deploy-dry').disabled = false;
+    loadDeployHistory();
+    toast(job.dryRun
+      ? `Dry run: ${job.stats.upload} to send, ${job.stats.skip} unchanged`
+      : job.status === 'done' ? `Deployed — ${job.stats.done} file(s)` : `Deploy ${job.status}${job.error ? ': ' + job.error : ''}`,
+      job.status === 'failed');
+  }
+}
+
+function renderDeployJob(job) {
+  const stats = $('#deploy-stats');
+  stats.classList.remove('hidden');
+  stats.textContent = job.dryRun
+    ? `plan: ${job.stats.upload} to send · ${job.stats.skip} unchanged`
+    : `${job.stats.done}/${job.stats.upload} sent${job.stats.failed ? ` · ${job.stats.failed} failed` : ''}${job.stats.skip ? ` · ${job.stats.skip} unchanged` : ''}`;
+  stats.className = 'pill ' + (job.status === 'failed' ? 'bad' : job.status === 'done' ? 'ok' : '');
+
+  const list = $('#deploy-files');
+  list.innerHTML = '';
+  const shown = job.files.filter((f) => f.action !== 'skip').slice(0, 400);
+  if (!shown.length && job.files.length) {
+    list.appendChild(el('div', 'clips-empty', 'Everything is already up to date.'));
+  }
+  for (const file of shown) {
+    const row = el('div', 'file-row dep-row ' + file.status);
+    row.appendChild(el('span', 'dep-act ' + file.action, file.action));
+    row.appendChild(el('span', 'fname', file.rel));
+    row.title = `${file.reason}${file.error ? ' — ' + file.error : ''}`;
+    if (file.size) row.appendChild(el('span', 'fsize', humanSize(file.size)));
+    list.appendChild(row);
+  }
+
+  const logBox = $('#deploy-log');
+  logBox.innerHTML = '';
+  for (const line of job.log) {
+    let cls = 'dline';
+    if (line.startsWith('!')) cls += ' err';
+    else if (line.startsWith('↑') || line.startsWith('-')) cls += ' up';
+    else if (line.startsWith('$')) cls += ' cmd';
+    logBox.appendChild(el('div', cls, line));
+  }
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+/* --------------------------------------------------------------- git */
+
+async function loadGitStatus() {
+  const p = activeProject();
+  if (!p) return;
+  try {
+    const st = await api(`/api/git/status?id=${encodeURIComponent(p.id)}`);
+    state.git.status = st;
+    renderGit();
+  } catch (err) {
+    $('#git-branch').textContent = 'git error';
+    $('#git-branch').className = 'pill bad';
+    $('#git-diff').innerHTML = '';
+    $('#git-diff').appendChild(el('div', 'preview-empty', err.message));
+  }
+}
+
+function renderGit() {
+  const st = state.git.status;
+  if (!st) return;
+
+  $('#git-branch').textContent = st.branch || 'detached';
+  $('#git-branch').className = 'pill ok';
+  $('#git-remote').textContent = st.remote || '';
+
+  const sync = $('#git-sync');
+  const bits = [];
+  if (st.ahead) bits.push(`↑${st.ahead}`);
+  if (st.behind) bits.push(`↓${st.behind}`);
+  sync.classList.toggle('hidden', !bits.length);
+  sync.textContent = bits.join(' ');
+
+  const staged = st.files.filter((f) => f.staged);
+  const unstaged = st.files.filter((f) => !f.staged);
+  drawGitFiles($('#git-staged'), staged, true);
+  drawGitFiles($('#git-unstaged'), unstaged, false);
+  renderTabDots();
+}
+
+function statClass(file) {
+  if (file.untracked) return { cls: 'new', ch: 'U' };
+  const c = file.staged ? file.index : file.work;
+  if (c === 'A') return { cls: 'add', ch: 'A' };
+  if (c === 'D') return { cls: 'del', ch: 'D' };
+  if (c === 'R') return { cls: 'mod', ch: 'R' };
+  return { cls: 'mod', ch: 'M' };
+}
+
+function drawGitFiles(container, files, staged) {
+  container.innerHTML = '';
+  if (!files.length) {
+    container.appendChild(el('div', 'clips-empty', staged ? 'Nothing staged' : 'No changes'));
+    return;
+  }
+  for (const file of files) {
+    const row = el('div', 'file-row git-file');
+    const stat = statClass(file);
+    row.appendChild(el('span', 'gf-stat ' + stat.cls, stat.ch));
+    row.appendChild(el('span', 'fname', file.path));
+
+    const btn = el('button', 'ghost-btn', staged ? '−' : '+');
+    btn.title = staged ? 'Unstage' : 'Stage';
+    btn.onclick = async (e) => {
+      e.stopPropagation();
+      try {
+        const st = await api(staged ? '/api/git/unstage' : '/api/git/stage', {
+          method: 'POST',
+          body: { id: activeProject().id, paths: [file.path] },
+        });
+        state.git.status = st;
+        renderGit();
+      } catch (err) { toast(err.message, true); }
+    };
+    row.appendChild(btn);
+
+    if (state.git.selected === file.path && state.git.staged === staged) row.classList.add('active');
+    row.onclick = () => {
+      state.git.selected = file.path;
+      state.git.staged = staged;
+      renderGit();
+      showDiff(file, staged);
+    };
+    container.appendChild(row);
+  }
+}
+
+async function showDiff(file, staged) {
+  const p = activeProject();
+  const box = $('#git-diff');
+  box.innerHTML = '';
+  try {
+    const data = await api(`/api/git/diff?id=${encodeURIComponent(p.id)}&path=${encodeURIComponent(file.path)}&staged=${staged ? 1 : 0}`);
+    if (!data.diff.trim()) {
+      box.appendChild(el('div', 'preview-empty', file.untracked ? 'New file — not yet tracked by git.' : 'No textual changes.'));
+      return;
+    }
+    const pre = el('pre');
+    for (const line of data.diff.split('\n')) {
+      let cls = 'dl';
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index ')) cls += ' meta';
+      else if (line.startsWith('@@')) cls += ' hunk';
+      else if (line.startsWith('+')) cls += ' add';
+      else if (line.startsWith('-')) cls += ' del';
+      pre.appendChild(el('div', cls, line || ' '));
+    }
+    box.appendChild(pre);
+  } catch (err) {
+    box.appendChild(el('div', 'preview-empty', err.message));
+  }
+}
+
+async function gitAction(label, fn) {
+  try {
+    const result = await fn();
+    if (result && result.status) {
+      state.git.status = result.status;
+      renderGit();
+    } else {
+      await loadGitStatus();
+    }
+    toast(label);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/* --------------------------------------------------------------- profiles */
+
+function activeProfile() {
+  const list = state.profiles.profiles || [];
+  return list.find((p) => p.id === state.profiles.active) || list[0] || { name: 'Default' };
+}
+
+function renderProfileButton() {
+  $('#profile-name').textContent = activeProfile().name;
+  $('#profile-btn').title = `Profile: ${activeProfile().name} — click to switch`;
+}
+
+function toggleProfileMenu() {
+  const menu = $('#profile-menu');
+  if (!menu.classList.contains('hidden')) return closeProfileMenu();
+
+  menu.innerHTML = '';
+  for (const profile of state.profiles.profiles || []) {
+    const item = el('div', 'menu-item' + (profile.id === state.profiles.active ? ' on' : ''));
+    item.appendChild(el('span', 'mi-name', (profile.id === state.profiles.active ? '● ' : '○ ') + profile.name));
+    item.appendChild(el('span', 'mi-count', `${profile.projects}`));
+    item.onclick = () => { closeProfileMenu(); switchProfile(profile.id); };
+    menu.appendChild(item);
+  }
+  menu.appendChild(el('div', 'menu-sep'));
+  const manage = el('div', 'menu-item', 'Manage profiles…');
+  manage.onclick = () => { closeProfileMenu(); showTab('settings'); setTimeout(() => {
+    const node = document.querySelector('#settings-profiles');
+    if (node) node.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, 120); };
+  menu.appendChild(manage);
+
+  menu.classList.remove('hidden');
+  setTimeout(() => document.addEventListener('mousedown', outsideProfileMenu), 0);
+}
+
+function outsideProfileMenu(e) {
+  if (e.target.closest('#profile-menu') || e.target.closest('#profile-btn')) return;
+  closeProfileMenu();
+}
+
+function closeProfileMenu() {
+  $('#profile-menu').classList.add('hidden');
+  document.removeEventListener('mousedown', outsideProfileMenu);
+}
+
+/** Profiles own their projects, so all per-project views are torn down. */
+async function switchProfile(id) {
+  if (id === state.profiles.active) return;
+  try {
+    await api('/api/profiles/activate', { method: 'POST', body: { id } });
+  } catch (err) {
+    return toast(err.message, true);
+  }
+
+  for (const entry of state.terms.values()) {
+    try { entry.ws.close(); } catch (_) {}
+    entry.term.dispose();
+    entry.host.remove();
+  }
+  state.terms.clear();
+  state.codeHosts.forEach((h) => h.remove());
+  state.codeHosts.clear();
+  state.cpanelHosts.forEach((h) => h.remove());
+  state.cpanelHosts.clear();
+
+  state.activeId = null;
+  localStorage.removeItem('hangar.activeId');
+  state.clips.items = [];
+  state.todo.items = [];
+
+  await refreshState();
+  renderProfileButton();
+  if (state.projects.length) selectProject(state.projects[0].id);
+  else renderEmpty();
+  toast(`Switched to ${activeProfile().name}`);
+}
+
+function renderProfilesSection(body) {
+  const section = el('section');
+  section.id = 'settings-profiles';
+  section.appendChild(el('h2', null, 'Profiles'));
+  section.appendChild(el('p', 'hint', 'Each profile keeps its own projects, dev-root folder, todos and clips. Handy for separating clients — or for sharing this Mac with someone else.'));
+
+  for (const profile of state.profiles.profiles || []) {
+    const row = el('div', 'profile-row' + (profile.id === state.profiles.active ? ' active' : ''));
+
+    const nameWrap = el('div', 'pr-name');
+    const nameInput = document.createElement('input');
+    nameInput.value = profile.name;
+    nameInput.onchange = async () => {
+      try {
+        await api(`/api/profiles/${profile.id}`, { method: 'PATCH', body: { name: nameInput.value } });
+        await refreshState();
+        renderProfileButton();
+        renderSettings();
+      } catch (err) { toast(err.message, true); }
+    };
+    nameWrap.appendChild(nameInput);
+    row.appendChild(nameWrap);
+    row.appendChild(el('span', 'pr-meta', `${profile.projects} project${profile.projects === 1 ? '' : 's'}`));
+
+    if (profile.id !== state.profiles.active) {
+      const use = el('button', 'ghost-btn', 'Use');
+      use.onclick = () => switchProfile(profile.id);
+      row.appendChild(use);
+    } else {
+      row.appendChild(el('span', 'pill ok', 'active'));
+    }
+
+    const dup = el('button', 'ghost-btn', 'Duplicate');
+    dup.onclick = async () => {
+      try {
+        await api('/api/profiles', { method: 'POST', body: { name: profile.name + ' copy', copyFrom: profile.id } });
+        await refreshState();
+        renderSettings();
+        toast('Profile duplicated');
+      } catch (err) { toast(err.message, true); }
+    };
+
+    const exp = el('button', 'ghost-btn', 'Export');
+    exp.onclick = () => exportProfile(profile);
+
+    row.append(dup, exp);
+
+    if ((state.profiles.profiles || []).length > 1) {
+      const del = el('button', 'danger-btn', '✕');
+      del.title = 'Remove profile';
+      del.onclick = async () => {
+        if (!confirm(`Remove the profile "${profile.name}"? Its data folder is kept on disk (renamed with a .removed suffix), and no project folders are touched.`)) return;
+        try {
+          await api(`/api/profiles/${profile.id}`, { method: 'DELETE' });
+          await refreshState();
+          renderProfileButton();
+          if (!state.projects.some((p) => p.id === state.activeId)) {
+            state.activeId = null;
+            if (state.projects.length) selectProject(state.projects[0].id);
+          }
+          renderSettings();
+          toast('Profile removed');
+        } catch (err) { toast(err.message, true); }
+      };
+      row.appendChild(del);
+    }
+
+    section.appendChild(row);
+  }
+
+  const newField = field('New profile name', 'text', '', 'Client work');
+  section.appendChild(newField);
+
+  const actions = el('div', 'actions');
+  const addEmpty = el('button', 'primary-btn', 'Create empty');
+  addEmpty.onclick = () => createProfile(newField.querySelector('input').value, null);
+  const addCopy = el('button', 'ghost-btn', 'Create from current');
+  addCopy.onclick = () => createProfile(newField.querySelector('input').value, state.profiles.active);
+
+  const importLabel = el('label', 'ghost-btn', 'Import…');
+  importLabel.style.cursor = 'pointer';
+  const importInput = document.createElement('input');
+  importInput.type = 'file';
+  importInput.accept = 'application/json,.json';
+  importInput.style.display = 'none';
+  importInput.onchange = () => {
+    const file = importInput.files && importInput.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        const bundle = JSON.parse(String(reader.result));
+        await api('/api/profiles/import', { method: 'POST', body: { bundle } });
+        await refreshState();
+        renderSettings();
+        toast('Profile imported');
+      } catch (err) {
+        toast(err.message || 'Could not read that file', true);
+      }
+    };
+    reader.readAsText(file);
+  };
+  importLabel.appendChild(importInput);
+
+  actions.append(addEmpty, addCopy, importLabel);
+  section.appendChild(actions);
+  body.appendChild(section);
+}
+
+async function createProfile(name, copyFrom) {
+  if (!String(name || '').trim()) return toast('Give the profile a name first', true);
+  try {
+    await api('/api/profiles', { method: 'POST', body: { name, copyFrom } });
+    await refreshState();
+    renderSettings();
+    toast(`Profile "${name}" created`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function exportProfile(profile) {
+  try {
+    const bundle = await api(`/api/profiles/${profile.id}/export`);
+    const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `hangar-profile-${profile.id}.json`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+    toast('Exported to your Downloads folder');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/* --------------------------------------------------------------- clipboard */
+
+function applyClipsCollapsed() {
+  $('#clips').classList.toggle('collapsed', state.clips.collapsed);
+  $('#clips-toggle').textContent = state.clips.collapsed ? '▸' : '▾';
+}
+
+async function loadClips() {
+  const p = activeProject();
+  if (!p) return;
+  try {
+    const data = await api(`/api/clips?id=${encodeURIComponent(p.id)}`);
+    state.clips.items = data.items;
+    renderClips();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function clipLabel(clip) {
+  if (clip.label) return clip.label;
+  const line = String(clip.text).split('\n').find((l) => l.trim()) || '';
+  return line.trim().slice(0, 60) || '(empty)';
+}
+
+function renderClips() {
+  const p = activeProject();
+  const list = $('#clips-list');
+  list.innerHTML = '';
+  const items = state.clips.items;
+
+  state.clipCounts[p.id] = items.length;
+  $('#clips-count').textContent = items.length ? String(items.length) : '';
+
+  if (!items.length) {
+    list.appendChild(el('div', 'clips-empty', 'Nothing saved for this project yet. Copy something, then press ⎘ to keep it here.'));
+    return;
+  }
+
+  const sorted = [...items].sort((a, b) => (a.pinned === b.pinned ? 0 : a.pinned ? -1 : 1));
+
+  for (const clip of sorted) {
+    const row = el('div', 'clip-row' + (clip.pinned ? ' pinned' : ''));
+    const lines = String(clip.text).split('\n').length;
+    row.title = clip.text.slice(0, 400) + (clip.text.length > 400 ? '…' : '');
+
+    row.appendChild(el('span', 'clip-text', (clip.pinned ? '★ ' : '') + clipLabel(clip)));
+
+    const actions = el('div', 'clip-actions');
+
+    const send = el('button', null, '▸');
+    send.title = 'Send to the terminal in view';
+    send.onclick = (e) => { e.stopPropagation(); sendClipToTerminal(clip); };
+
+    const pin = el('button', null, clip.pinned ? '☆' : '★');
+    pin.title = clip.pinned ? 'Unpin' : 'Pin to top';
+    pin.onclick = async (e) => {
+      e.stopPropagation();
+      const data = await api(`/api/clips/${clip.id}`, { method: 'PATCH', body: { id: p.id, pinned: !clip.pinned } });
+      state.clips.items = data.items;
+      renderClips();
+    };
+
+    const edit = el('button', null, '✎');
+    edit.title = 'Edit';
+    edit.onclick = (e) => { e.stopPropagation(); openClipEditor(clip); };
+
+    const del = el('button', 'del', '✕');
+    del.title = 'Delete';
+    del.onclick = async (e) => {
+      e.stopPropagation();
+      const data = await api(`/api/clips/${clip.id}?id=${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+      state.clips.items = data.items;
+      renderClips();
+    };
+
+    actions.append(send, pin, edit, del);
+    row.appendChild(actions);
+
+    row.onclick = () => copyClip(clip, lines);
+    list.appendChild(row);
+  }
+}
+
+async function copyClip(clip, lines) {
+  try {
+    await api('/api/clips/copy', { method: 'POST', body: { text: clip.text } });
+    toast(`Copied${lines > 1 ? ` ${lines} lines` : ''} — ${clipLabel(clip).slice(0, 40)}`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+/** Types the clip into whichever terminal is on screen (Claude counts). */
+function sendClipToTerminal(clip) {
+  const p = activeProject();
+  const visible = [state.slotA, state.split ? state.slotB : null].filter(Boolean);
+  const kind = visible.includes('claude') && !visible.includes('terminal') ? 'claude'
+    : visible.includes('terminal') ? 'terminal'
+    : visible.includes('claude') ? 'claude'
+    : null;
+
+  if (!kind) return toast('Open the Terminal or Claude tab first', true);
+  const entry = state.terms.get(termKey(p.id, kind));
+  if (!entry || entry.exited || entry.ws.readyState !== 1) {
+    return toast(`No running ${kind === 'claude' ? 'Claude session' : 'terminal'} to send to`, true);
+  }
+  entry.ws.send(JSON.stringify({ type: 'input', data: clip.text }));
+  entry.term.focus();
+  toast(`Sent to ${kind === 'claude' ? 'Claude' : 'terminal'}`);
+}
+
+async function grabClip() {
+  const p = activeProject();
+  if (!p) return;
+  try {
+    const data = await api('/api/clips', { method: 'POST', body: { id: p.id } });
+    state.clips.items = data.items;
+    renderClips();
+    toast('Saved from clipboard');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function openClipEditor(clip) {
+  const p = activeProject();
+  const isNew = !clip;
+  let labelInput, textArea;
+
+  openModal(isNew ? 'New clip' : 'Edit clip', (body) => {
+    const f1 = el('div', 'field');
+    f1.appendChild(el('label', null, 'Label (optional — defaults to the first line)'));
+    labelInput = document.createElement('input');
+    labelInput.value = clip ? clip.label : '';
+    labelInput.placeholder = 'deploy command';
+    f1.appendChild(labelInput);
+
+    const f2 = el('div', 'field');
+    f2.appendChild(el('label', null, 'Content'));
+    textArea = document.createElement('textarea');
+    textArea.id = 'clip-editor';
+    textArea.value = clip ? clip.text : '';
+    f2.appendChild(textArea);
+
+    body.append(f1, f2);
+    setTimeout(() => textArea.focus(), 40);
+  }, [
+    { label: 'Cancel', onClick: (close) => close() },
+    {
+      label: 'Save',
+      cls: 'primary-btn',
+      onClick: async (close) => {
+        const text = textArea.value;
+        if (!text.trim()) return toast('Nothing to save', true);
+        try {
+          const data = isNew
+            ? await api('/api/clips', { method: 'POST', body: { id: p.id, text, label: labelInput.value } })
+            : await api(`/api/clips/${clip.id}`, { method: 'PATCH', body: { id: p.id, text, label: labelInput.value } });
+          state.clips.items = data.items;
+          renderClips();
+          close();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      },
+    },
+  ]);
+}
+
+/* --------------------------------------------------------------- cpanel */
+
+function showCpanel(project) {
+  const tabs = project.cpanelTabs || [];
+  const strip = $('#cpanel-subtabs');
+  const stack = $('#cpanel-hosts');
+  strip.innerHTML = '';
+  stack.querySelectorAll('.host').forEach((h) => h.classList.remove('active'));
+
+  if (!tabs.length) {
+    let hint = stack.querySelector('.cp-hint');
+    if (!hint) {
+      hint = el('div', 'host cp-hint');
+      const box = el('div', 'empty active');
+      box.appendChild(el('h1', null, 'No cPanel configured'));
+      box.appendChild(el('p', null, 'Add this project’s cPanel URL in Settings and it will open here, with a subtab per service.'));
+      const btn = el('button', 'primary-btn', 'Open Settings');
+      btn.onclick = () => showTab('settings');
+      box.appendChild(btn);
+      hint.appendChild(box);
+      stack.appendChild(hint);
+    }
+    hint.classList.add('active');
+    return;
+  }
+  const hint = stack.querySelector('.cp-hint');
+  if (hint) hint.classList.remove('active');
+
+  if (state.cpanel.activeIndex >= tabs.length) state.cpanel.activeIndex = 0;
+
+  tabs.forEach((tab, i) => {
+    const btn = el('button', 'subtab' + (i === state.cpanel.activeIndex ? ' active' : ''), tab.label);
+    btn.title = tab.url;
+    btn.onclick = () => {
+      state.cpanel.activeIndex = i;
+      showCpanel(project);
+    };
+    strip.appendChild(btn);
+  });
+
+  const tab = tabs[state.cpanel.activeIndex];
+  const key = `${project.id}:${state.cpanel.activeIndex}`;
+  let host = state.cpanelHosts.get(key);
+  if (!host) {
+    host = el('div', 'host');
+    const frame = document.createElement('iframe');
+    frame.src = tab.url;
+    frame.allow = 'clipboard-read; clipboard-write';
+    host.appendChild(frame);
+    stack.appendChild(host);
+    state.cpanelHosts.set(key, host);
+  }
+  host.classList.add('active');
+}
+
+function currentCpanelTab() {
+  const p = activeProject();
+  const tabs = (p && p.cpanelTabs) || [];
+  return tabs[state.cpanel.activeIndex] || null;
+}
+
+/* --------------------------------------------------------------- ftp */
+
+function ftpConfigured(project) {
+  const f = project.ftp || {};
+  return !!(f.host && f.user);
+}
+
+function showFtp(project) {
+  const target = $('#ftp-target');
+  const f = project.ftp || {};
+  const saved = state.ftpSaved[project.id];
+
+  if (!ftpConfigured(project)) {
+    target.textContent = 'not configured';
+    target.className = 'pill';
+    $('#ftp-remote').innerHTML = '';
+    const note = el('div', 'preview-empty', 'Add FTP host and username in Settings, then save the password.');
+    const btn = el('button', 'ghost-btn', 'Open Settings');
+    btn.onclick = () => showTab('settings');
+    note.appendChild(document.createElement('br'));
+    note.appendChild(btn);
+    $('#ftp-remote').appendChild(note);
+    loadFtpLocal('.');
+    setFtpStatus('FTP is not set up for this project.', 'bad');
+    return;
+  }
+
+  target.textContent = `${f.protocol}://${f.user}@${f.host}${f.rootPath && f.rootPath !== '/' ? f.rootPath : ''}`;
+  target.className = 'pill ' + (saved ? 'ok' : 'bad');
+  target.title = saved ? 'Password saved in Keychain' : 'No password saved yet — add it in Settings';
+
+  loadFtpLocal(state.ftp.localRel);
+  if (saved) loadFtpRemote(state.ftp.remoteRel);
+  else {
+    $('#ftp-remote').innerHTML = '';
+    $('#ftp-remote').appendChild(el('div', 'preview-empty', 'No password saved. Add it in Settings.'));
+    setFtpStatus('No password saved for this account.', 'bad');
+  }
+}
+
+function setFtpStatus(message, kind) {
+  const node = $('#ftp-status');
+  node.textContent = message || '';
+  node.className = 'ftp-status' + (kind ? ' ' + kind : '');
+}
+
+/**
+ * Renders one pane of the FTP manager with checkbox multi-select. `side` is
+ * 'local' or 'remote'. Clicking a folder name navigates; clicking a file name
+ * (or any checkbox) toggles selection; shift-click a checkbox selects a range.
+ */
+function renderFtpPane(side, items, navigate) {
+  const list = $(side === 'local' ? '#ftp-local' : '#ftp-remote');
+  const sel = state.ftp[side + 'Sel'];
+  state.ftp[side + 'Items'] = items;
+  list.innerHTML = '';
+  if (!items.length) {
+    list.appendChild(el('div', 'preview-empty', 'Empty folder'));
+    updateFtpBar();
+    return;
+  }
+
+  let lastIndex = -1;
+  items.forEach((item, i) => {
+    const row = el('div', 'file-row ftp-item' + (item.dir ? ' is-dir' : '') + (sel.has(item.name) ? ' picked' : ''));
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = sel.has(item.name);
+    cb.onclick = (e) => {
+      e.stopPropagation();
+      if (e.shiftKey && lastIndex >= 0) {
+        const [a, b] = [lastIndex, i].sort((x, y) => x - y);
+        for (let k = a; k <= b; k++) sel.add(items[k].name);
+      } else {
+        if (cb.checked) sel.add(item.name); else sel.delete(item.name);
+      }
+      lastIndex = i;
+      renderFtpPane(side, items, navigate);
+    };
+    row.appendChild(cb);
+
+    const name = el('span', 'fname', (item.dir ? '📁 ' : '📄 ') + item.name);
+    row.appendChild(name);
+    if (!item.dir) row.appendChild(el('span', 'fsize', humanSize(item.size)));
+
+    name.onclick = () => {
+      if (item.dir) return navigate(item);
+      if (sel.has(item.name)) sel.delete(item.name); else sel.add(item.name);
+      lastIndex = i;
+      renderFtpPane(side, items, navigate);
+    };
+    list.appendChild(row);
+  });
+  updateFtpBar();
+}
+
+function updateFtpBar() {
+  const l = state.ftp.localSel.size;
+  const r = state.ftp.remoteSel.size;
+  $('#ftp-local-crumb').dataset.count = l;
+  $('#ftp-upload').textContent = l ? `→ ${l}` : '→';
+  $('#ftp-download').textContent = r ? `← ${r}` : '←';
+  $('#ftp-upload').disabled = !l;
+  $('#ftp-download').disabled = !r;
+  $('#ftp-delete').disabled = !r;
+  $('#ftp-local-count').textContent = l ? `${l} selected` : '';
+  $('#ftp-remote-count').textContent = r ? `${r} selected` : '';
+}
+
+function setFtpStatus(message, kind) {
+  const node = $('#ftp-status');
+  node.textContent = message || '';
+  node.className = 'ftp-status' + (kind ? ' ' + kind : '');
+}
+
+async function loadFtpLocal(rel) {
+  const p = activeProject();
+  if (!p) return;
+  state.ftp.localRel = rel || '.';
+  state.ftp.localSel = new Set();
+  const list = $('#ftp-local');
+  list.innerHTML = '';
+  try {
+    const data = await api(`/api/files?id=${encodeURIComponent(p.id)}&rel=${encodeURIComponent(state.ftp.localRel)}&hidden=1`);
+    $('#ftp-local-crumb').textContent = data.rel || p.name;
+    $('#ftp-local-up').disabled = !data.rel;
+    renderFtpPane('local', data.items, (item) => loadFtpLocal(item.rel));
+  } catch (err) {
+    list.appendChild(el('div', 'preview-empty', err.message));
+  }
+}
+
+async function loadFtpRemote(rel) {
+  const p = activeProject();
+  if (!p || !ftpConfigured(p)) return;
+  state.ftp.remoteRel = rel || '.';
+  state.ftp.remoteSel = new Set();
+  const list = $('#ftp-remote');
+  list.innerHTML = '';
+  list.appendChild(el('div', 'preview-empty', 'Connecting…'));
+  setFtpStatus('Connecting…');
+
+  try {
+    const data = await api(`/api/ftp/list?id=${encodeURIComponent(p.id)}&rel=${encodeURIComponent(state.ftp.remoteRel)}`);
+    $('#ftp-remote-crumb').textContent = data.rel || '/';
+    $('#ftp-remote-up').disabled = !data.rel;
+    renderFtpPane('remote', data.items, (item) => {
+      const next = state.ftp.remoteRel === '.' || !state.ftp.remoteRel ? item.name : `${state.ftp.remoteRel}/${item.name}`;
+      loadFtpRemote(next);
+    });
+    setFtpStatus(`${data.items.length} items in ${data.path}`, 'ok');
+  } catch (err) {
+    list.innerHTML = '';
+    list.appendChild(el('div', 'preview-empty', err.message));
+    setFtpStatus(err.message, 'bad');
+  }
+}
+
+/** The items currently checked on one side, as {name,dir} for the API. */
+function ftpSelectedItems(side) {
+  const sel = state.ftp[side + 'Sel'];
+  return (state.ftp[side + 'Items'] || []).filter((it) => sel.has(it.name)).map((it) => ({ name: it.name, dir: it.dir }));
+}
+
+async function ftpAction(label, fn) {
+  if (state.ftp.busy) return;
+  state.ftp.busy = true;
+  setFtpStatus(label + '…');
+  try {
+    await fn();
+    setFtpStatus(label + ' — done', 'ok');
+  } catch (err) {
+    setFtpStatus(err.message, 'bad');
+    toast(err.message, true);
+  } finally {
+    state.ftp.busy = false;
+  }
+}
+
+/* --------------------------------------------------------------- settings */
+
+function renderSettings() {
+  const p = activeProject();
+  const body = $('#settings-body');
+  body.innerHTML = '';
+  if (!p) return;
+
+  /* --- project --- */
+  const proj = el('section');
+  proj.appendChild(el('h2', null, 'Project'));
+
+  const nameField = field('Display name', 'text', p.name);
+  const pathField = field('Folder', 'text', p.path);
+  pathField.querySelector('input').disabled = true;
+  proj.append(nameField, pathField);
+
+  const projActions = el('div', 'actions');
+  const saveProj = el('button', 'primary-btn', 'Save');
+  saveProj.onclick = async () => {
+    p.name = nameField.querySelector('input').value.trim() || p.name;
+    await saveProjects();
+    selectProject(p.id);
+    showTab('settings');
+    toast('Project saved');
+  };
+  const removeProj = el('button', 'danger-btn', 'Remove project');
+  removeProj.onclick = () => removeProject(p);
+  projActions.append(saveProj, removeProj);
+  proj.appendChild(projActions);
+  body.appendChild(proj);
+
+  /* --- cpanel --- */
+  const cp = el('section');
+  cp.appendChild(el('h2', null, 'cPanel'));
+  const cpBase = field('cPanel URL', 'text', p.cpanel, 'https://server.host:2083');
+  cp.appendChild(cpBase);
+
+  cp.appendChild(el('label', null, 'Subtabs'));
+  const subWrap = el('div');
+  const drawSubs = (tabs) => {
+    subWrap.innerHTML = '';
+    tabs.forEach((tab, i) => {
+      const row = el('div', 'sub-row');
+      const label = document.createElement('input');
+      label.className = 'label-in';
+      label.value = tab.label;
+      label.placeholder = 'Label';
+      const url = document.createElement('input');
+      url.value = tab.url;
+      url.placeholder = 'https://…';
+      const del = el('button', 'ghost-btn', '✕');
+      del.onclick = () => { tabs.splice(i, 1); drawSubs(tabs); };
+      label.oninput = () => { tab.label = label.value; };
+      url.oninput = () => { tab.url = url.value; };
+      row.append(label, url, del);
+      subWrap.appendChild(row);
+    });
+  };
+  const workingTabs = (p.cpanelTabs || []).map((t) => ({ ...t }));
+  drawSubs(workingTabs);
+  cp.appendChild(subWrap);
+
+  const cpActions = el('div', 'actions');
+  const addSub = el('button', 'ghost-btn', '+ Subtab');
+  addSub.onclick = () => { workingTabs.push({ label: 'New', url: '' }); drawSubs(workingTabs); };
+  const resetSubs = el('button', 'ghost-btn', 'Reset to defaults');
+  resetSubs.onclick = async () => {
+    p.cpanel = cpBase.querySelector('input').value.trim();
+    p.cpanelTabs = [];
+    await saveProjects();
+    renderSettings();
+    toast('Subtabs reset');
+  };
+  const saveCp = el('button', 'primary-btn', 'Save');
+  saveCp.onclick = async () => {
+    p.cpanel = cpBase.querySelector('input').value.trim();
+    p.cpanelTabs = workingTabs.filter((t) => t.url.trim());
+    await saveProjects();
+    state.cpanelHosts.forEach((host, key) => {
+      if (key.startsWith(p.id + ':')) { host.remove(); state.cpanelHosts.delete(key); }
+    });
+    renderSettings();
+    toast('cPanel saved');
+  };
+  cpActions.append(addSub, resetSubs, saveCp);
+  cp.appendChild(cpActions);
+  cp.appendChild(el('p', 'hint', 'Leaving subtabs empty regenerates cPanel / Webmail / phpMyAdmin from the base URL.'));
+  body.appendChild(cp);
+
+  /* --- ftp --- */
+  const ftpSec = el('section');
+  ftpSec.appendChild(el('h2', null, 'FTP'));
+  const f = p.ftp || {};
+
+  const protoField = el('div', 'field');
+  protoField.appendChild(el('label', null, 'Protocol'));
+  const protoSel = document.createElement('select');
+  for (const opt of [['ftp', 'FTP'], ['ftps', 'FTPS (explicit TLS)'], ['sftp', 'SFTP (over SSH)']]) {
+    protoSel.appendChild(new Option(opt[1], opt[0]));
+  }
+  protoSel.value = f.protocol || 'ftp';
+  protoField.appendChild(protoSel);
+
+  const hostRow = el('div', 'row');
+  const hostField = field('Host', 'text', f.host, 'ftp.example.com');
+  const portField = field('Port', 'number', f.port || '', '21');
+  hostRow.append(hostField, portField);
+
+  const userRow = el('div', 'row');
+  const userField = field('Username', 'text', f.user);
+  const rootField = field('Remote root', 'text', f.rootPath || '/', '/public_html');
+  userRow.append(userField, rootField);
+
+  const passField = field('Password', 'password', '', state.ftpSaved[p.id] ? '•••••• saved in Keychain' : 'not saved yet');
+
+  ftpSec.append(protoField, hostRow, userRow, passField);
+
+  const ftpActions = el('div', 'actions');
+  const saveFtp = el('button', 'primary-btn', 'Save');
+  saveFtp.onclick = async () => {
+    p.ftp = {
+      protocol: protoSel.value,
+      host: hostField.querySelector('input').value.trim(),
+      port: Number(portField.querySelector('input').value) || 0,
+      user: userField.querySelector('input').value.trim(),
+      rootPath: rootField.querySelector('input').value.trim() || '/',
+    };
+    await saveProjects();
+
+    const pw = passField.querySelector('input').value;
+    if (pw) {
+      try {
+        await api('/api/ftp/password', { method: 'POST', body: { id: p.id, user: p.ftp.user, password: pw } });
+        passField.querySelector('input').value = '';
+        toast('FTP settings and password saved');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    } else {
+      toast('FTP settings saved');
+    }
+    await refreshState();
+    renderSettings();
+  };
+
+  const testFtp = el('button', 'ghost-btn', 'Test connection');
+  testFtp.onclick = async () => {
+    testFtp.textContent = 'Testing…';
+    try {
+      const r = await api('/api/ftp/test', { method: 'POST', body: { id: p.id } });
+      toast(`Connected to ${r.host} in ${r.ms}ms — ${r.entries} items in ${r.root}`);
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      testFtp.textContent = 'Test connection';
+    }
+  };
+
+  const clearPw = el('button', 'ghost-btn', 'Forget password');
+  clearPw.onclick = async () => {
+    await api('/api/ftp/password', { method: 'POST', body: { id: p.id, user: p.ftp && p.ftp.user, clear: true } });
+    await refreshState();
+    renderSettings();
+    toast('Password removed from Keychain');
+  };
+
+  ftpActions.append(saveFtp, testFtp, clearPw);
+  ftpSec.appendChild(ftpActions);
+  ftpSec.appendChild(el('p', 'hint', 'The password is stored in the macOS Keychain, never in Hangar’s config file.'));
+  body.appendChild(ftpSec);
+
+  /* --- claude defaults --- */
+  const cl = el('section');
+  cl.appendChild(el('h2', null, 'Claude defaults'));
+  const modelField = el('div', 'field');
+  modelField.appendChild(el('label', null, 'Model'));
+  const modelSel = document.createElement('select');
+  for (const m of state.claude.models || []) modelSel.appendChild(new Option(m.label, m.id));
+  modelSel.value = (p.claude && p.claude.model) || 'default';
+  modelField.appendChild(modelSel);
+
+  const verField = el('div', 'field');
+  verField.appendChild(el('label', null, 'CLI version'));
+  const verSel = document.createElement('select');
+  for (const v of state.claude.versions || []) verSel.appendChild(new Option(v.label, v.id));
+  verSel.value = (p.claude && p.claude.version) || 'installed';
+  verField.appendChild(verSel);
+
+  const effortField = el('div', 'field');
+  effortField.appendChild(el('label', null, 'Effort'));
+  const effortSel = document.createElement('select');
+  for (const e of state.claude.efforts || []) effortSel.appendChild(new Option(e.label, e.id));
+  effortSel.value = (p.claude && p.claude.effort) || 'default';
+  effortField.appendChild(effortSel);
+
+  const permField = el('div', 'field');
+  permField.appendChild(el('label', null, 'Permission mode'));
+  const permSel = document.createElement('select');
+  for (const m of state.claude.permissionModes || []) permSel.appendChild(new Option(m.label, m.id));
+  permSel.value = (p.claude && p.claude.permissionMode) || 'default';
+  permField.appendChild(permSel);
+
+  const argsField = field('Extra CLI arguments', 'text', (p.claude && p.claude.extraArgs) || '', '--verbose');
+
+  cl.append(modelField, effortField, verField, permField, argsField);
+  const clActions = el('div', 'actions');
+  const saveCl = el('button', 'primary-btn', 'Save');
+  saveCl.onclick = async () => {
+    p.claude = {
+      ...(p.claude || {}),
+      model: modelSel.value,
+      effort: effortSel.value,
+      permissionMode: permSel.value,
+      extraArgs: argsField.querySelector('input').value.trim(),
+      version: verSel.value,
+    };
+    await saveProjects();
+    loadClaudePrefs();
+    toast('Claude defaults saved');
+  };
+  clActions.appendChild(saveCl);
+  cl.appendChild(clActions);
+  body.appendChild(cl);
+
+  /* --- deploy --- */
+  const dep = el('section');
+  dep.appendChild(el('h2', null, 'Deploy'));
+  const d = p.deploy || {};
+
+  const typeField = el('div', 'field');
+  typeField.appendChild(el('label', null, 'How this project ships'));
+  const typeSel = document.createElement('select');
+  for (const opt of [
+    ['', 'Not set'],
+    ['ftp', 'FTP / SFTP sync (shared hosting, cPanel)'],
+    ['git', 'git push'],
+    ['command', 'Custom command'],
+  ]) typeSel.appendChild(new Option(opt[1], opt[0]));
+  typeSel.value = d.type || '';
+  typeField.appendChild(typeSel);
+  dep.appendChild(typeField);
+
+  const buildField = field('Build first (optional)', 'text', d.buildCommand, 'npm run build');
+  const srcField = field('Local folder to upload', 'text', d.sourceDir || '.', 'dist');
+  const remoteField = field('Remote folder (under the FTP root)', 'text', d.remoteDir || '.', '.');
+  const excludeField = field('Extra excludes (comma separated)', 'text', (d.excludes || []).join(', '), 'tests, *.map');
+  const cmdField = field('Deploy command', 'text', d.command, 'npm run deploy');
+
+  const ftpOnly = [srcField, remoteField, excludeField];
+  const syncFields = () => {
+    ftpOnly.forEach((f) => f.classList.toggle('hidden', typeSel.value !== 'ftp'));
+    cmdField.classList.toggle('hidden', typeSel.value !== 'command');
+  };
+  typeSel.onchange = syncFields;
+
+  dep.append(buildField, ...ftpOnly, cmdField);
+  syncFields();
+
+  const depActions = el('div', 'actions');
+  const saveDep = el('button', 'primary-btn', 'Save');
+  saveDep.onclick = async () => {
+    p.deploy = {
+      type: typeSel.value,
+      buildCommand: buildField.querySelector('input').value.trim(),
+      sourceDir: srcField.querySelector('input').value.trim() || '.',
+      remoteDir: remoteField.querySelector('input').value.trim() || '.',
+      command: cmdField.querySelector('input').value.trim(),
+      excludes: excludeField.querySelector('input').value.split(',').map((s) => s.trim()).filter(Boolean),
+    };
+    await saveProjects();
+    renderTabBar();
+    renderSettings();
+    toast('Deploy target saved');
+  };
+  depActions.appendChild(saveDep);
+  dep.appendChild(depActions);
+  dep.appendChild(el('p', 'hint', 'FTP deploys upload only files that differ by size or timestamp, and always skip .git, node_modules and .env. Run a dry run first to see exactly what would change.'));
+  body.appendChild(dep);
+
+  /* --- tabs + run commands --- */
+  const meta = state.meta[p.id] || { caps: { tasks: [] }, tabs: {} };
+  const tabsSec = el('section');
+  tabsSec.appendChild(el('h2', null, 'Tabs for this project'));
+
+  const detected = [];
+  if (meta.caps.git) detected.push('git');
+  if (meta.caps.node) detected.push('node');
+  if (meta.caps.php) detected.push('php');
+  if (meta.caps.docker) detected.push('docker');
+  if (meta.caps.env) detected.push('.env');
+  tabsSec.appendChild(el('p', 'hint', detected.length
+    ? `Detected: ${detected.join(', ')}. Optional tabs are shown automatically — tick to force one on or off.`
+    : 'Nothing detected on disk — this looks like a plain site. Tick a box to force a tab on anyway.'));
+
+  const OPTIONAL = [
+    ['run', 'Run', meta.caps.tasks.length > 0 || (p.runCommands || []).length > 0],
+    ['git', 'Git', !!meta.caps.git],
+    ['deploy', 'Deploy', !!(p.deploy && p.deploy.type) || !!(p.ftp && p.ftp.host)],
+    ['cpanel', 'cPanel', !!(p.cpanelTabs && p.cpanelTabs.length)],
+    ['ftp', 'FTP', !!(p.ftp && p.ftp.host)],
+  ];
+  const overrides = { ...(p.tabs || {}) };
+  for (const [id, label, auto] of OPTIONAL) {
+    const row = el('label', 'check');
+    row.style.padding = '4px 0';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = typeof overrides[id] === 'boolean' ? overrides[id] : auto;
+    cb.onchange = () => { overrides[id] = cb.checked; };
+    row.appendChild(cb);
+    row.appendChild(document.createTextNode(` ${label}${auto ? ' (detected)' : ''}`));
+    tabsSec.appendChild(row);
+  }
+
+  const tabActions = el('div', 'actions');
+  const saveTabs = el('button', 'primary-btn', 'Save tabs');
+  saveTabs.onclick = async () => {
+    p.tabs = overrides;
+    await saveProjects();
+    renderTabBar();
+    showTab(slotTab(state.focusedSlot), state.focusedSlot, true);
+    renderSettings();
+    toast('Tabs updated');
+  };
+  const resetTabs = el('button', 'ghost-btn', 'Reset to auto');
+  resetTabs.onclick = async () => {
+    p.tabs = {};
+    await saveProjects();
+    renderTabBar();
+    showTab(slotTab(state.focusedSlot), state.focusedSlot, true);
+    renderSettings();
+    toast('Back to auto-detection');
+  };
+  tabActions.append(saveTabs, resetTabs);
+  tabsSec.appendChild(tabActions);
+  body.appendChild(tabsSec);
+
+  /* --- run commands --- */
+  const runSec = el('section');
+  runSec.appendChild(el('h2', null, 'Run commands'));
+  runSec.appendChild(el('p', 'hint', meta.caps.tasks.length
+    ? `${meta.caps.tasks.length} command${meta.caps.tasks.length === 1 ? '' : 's'} found automatically (npm scripts, artisan, compose). Add your own below — deploy scripts, watchers, anything.`
+    : 'Add commands to run from the Run tab — a dev server, a deploy script, docker compose.'));
+
+  const cmdWrap = el('div');
+  const working = (p.runCommands || []).map((c) => ({ ...c }));
+  const drawCmds = () => {
+    cmdWrap.innerHTML = '';
+    working.forEach((cmd, i) => {
+      const row = el('div', 'sub-row');
+      const label = document.createElement('input');
+      label.className = 'label-in';
+      label.value = cmd.label || '';
+      label.placeholder = 'Label';
+      label.oninput = () => { cmd.label = label.value; };
+      const command = document.createElement('input');
+      command.value = cmd.command || '';
+      command.placeholder = 'docker compose up';
+      command.oninput = () => { cmd.command = command.value; };
+      const del = el('button', 'ghost-btn', '✕');
+      del.onclick = () => { working.splice(i, 1); drawCmds(); };
+      row.append(label, command, del);
+      cmdWrap.appendChild(row);
+    });
+  };
+  drawCmds();
+  runSec.appendChild(cmdWrap);
+
+  const runActions = el('div', 'actions');
+  const addCmd = el('button', 'ghost-btn', '+ Command');
+  addCmd.onclick = () => { working.push({ id: 'c' + (working.length + 1), label: '', command: '' }); drawCmds(); };
+  const saveCmds = el('button', 'primary-btn', 'Save');
+  saveCmds.onclick = async () => {
+    p.runCommands = working.filter((c) => c.command.trim());
+    await saveProjects();
+    renderTabBar();
+    renderSettings();
+    toast('Run commands saved');
+  };
+  runActions.append(addCmd, saveCmds);
+  runSec.appendChild(runActions);
+  body.appendChild(runSec);
+
+  /* --- profiles --- */
+  renderProfilesSection(body);
+
+  /* --- global --- */
+  const glob = el('section');
+  glob.appendChild(el('h2', null, 'Hangar'));
+
+  const themeField = el('div', 'field');
+  themeField.appendChild(el('label', null, 'Theme'));
+  const themeSel = document.createElement('select');
+  for (const t of THEMES) themeSel.appendChild(new Option(t.label, t.id));
+  themeSel.value = currentThemeId();
+  themeSel.onchange = () => { applyTheme(themeSel.value); toast(`${THEMES.find((t) => t.id === themeSel.value).label} theme`); };
+  themeField.appendChild(themeSel);
+  glob.appendChild(themeField);
+
+  const devRootField = field('Dev root folder (scanned by “+”, per profile)', 'text', state.devRoot, '/Users/you/Documents/dev');
+  glob.appendChild(devRootField);
+  const rootActions = el('div', 'actions');
+  const saveRoot = el('button', 'ghost-btn', 'Save folder');
+  saveRoot.onclick = async () => {
+    const devRoot = devRootField.querySelector('input').value.trim();
+    if (!devRoot) return toast('Enter a folder path', true);
+    await api('/api/projects', { method: 'POST', body: { projects: state.projects, devRoot } });
+    await refreshState();
+    renderSettings();
+    toast('Dev root saved for this profile');
+  };
+  rootActions.appendChild(saveRoot);
+  glob.appendChild(rootActions);
+  const cs = state.codeServer || {};
+  const info = el('div', 'field');
+  info.appendChild(el('label', null, 'code-server'));
+  const csLine = el('div', 'hint', `${cs.state}${cs.binary ? ' · ' + cs.binary : ''}${cs.error ? ' · ' + cs.error : ''}`);
+  info.appendChild(csLine);
+  glob.appendChild(info);
+
+  const globActions = el('div', 'actions');
+  const startCs = el('button', 'ghost-btn', 'Start');
+  startCs.onclick = async () => {
+    state.codeServer = await api('/api/codeserver/start', { method: 'POST' });
+    renderCodeServerPill();
+    renderSettings();
+  };
+  const stopCs = el('button', 'ghost-btn', 'Stop');
+  stopCs.onclick = async () => {
+    state.codeServer = await api('/api/codeserver/stop', { method: 'POST' });
+    renderCodeServerPill();
+    renderSettings();
+  };
+  globActions.append(startCs, stopCs);
+  glob.appendChild(globActions);
+  glob.appendChild(el('p', 'hint', `Projects file: ${tildePath(state.configFile || '~/.hangar/projects.json')} · dev root: ${tildePath(state.devRoot)}`));
+  body.appendChild(glob);
+}
+
+function field(labelText, type, value, placeholder) {
+  const wrap = el('div', 'field');
+  wrap.appendChild(el('label', null, labelText));
+  const input = document.createElement('input');
+  input.type = type;
+  input.value = value == null ? '' : value;
+  if (placeholder) input.placeholder = placeholder;
+  wrap.appendChild(input);
+  return wrap;
+}
+
+async function saveProjects() {
+  await api('/api/projects', { method: 'POST', body: { projects: state.projects } });
+  await refreshState();
+}
+
+async function removeProject(p) {
+  if (!confirm(`Remove "${p.name}" from Hangar? The folder on disk is not touched.`)) return;
+  await api(`/api/projects/${p.id}`, { method: 'DELETE' });
+  for (const kind of ['terminal', 'claude']) {
+    const entry = state.terms.get(termKey(p.id, kind));
+    if (entry) {
+      try { entry.ws.close(); } catch (_) {}
+      entry.term.dispose();
+      entry.host.remove();
+      state.terms.delete(termKey(p.id, kind));
+    }
+  }
+  const host = state.codeHosts.get(p.id);
+  if (host) { host.remove(); state.codeHosts.delete(p.id); }
+  state.cpanelHosts.forEach((h, key) => {
+    if (key.startsWith(p.id + ':')) { h.remove(); state.cpanelHosts.delete(key); }
+  });
+  if (state.activeId === p.id) state.activeId = null;
+  await refreshState();
+  if (state.projects.length) selectProject(state.projects[0].id);
+  else renderEmpty();
+}
+
+/* --------------------------------------------------------------- modal */
+
+function openModal(title, buildBody, buttons) {
+  $('#modal-title').textContent = title;
+  const body = $('#modal-body');
+  body.innerHTML = '';
+  buildBody(body);
+  const foot = $('#modal-foot');
+  foot.innerHTML = '';
+  for (const b of buttons) {
+    const btn = el('button', b.cls || 'ghost-btn', b.label);
+    btn.onclick = () => b.onClick(closeModal);
+    foot.appendChild(btn);
+  }
+  $('#modal-backdrop').classList.remove('hidden');
+}
+
+function closeModal() {
+  $('#modal-backdrop').classList.add('hidden');
+}
+
+async function openAddDialog() {
+  let candidates = [];
+  try { candidates = (await api('/api/scan')).candidates; } catch (_) {}
+  const checked = new Set();
+
+  openModal('Add projects', (body) => {
+    const manual = el('div', 'field');
+    manual.appendChild(el('label', null, 'Add a folder by path'));
+    const input = document.createElement('input');
+    input.placeholder = '/Users/you/Documents/dev/my-project';
+    manual.appendChild(input);
+    body.appendChild(manual);
+    body._manualInput = input;
+
+    if (candidates.length) {
+      body.appendChild(el('label', null, `Or pick from ${candidates.length} folders in your dev root:`));
+      for (const c of candidates) {
+        const row = el('label', 'scan-row');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.onchange = () => cb.checked ? checked.add(c.path) : checked.delete(c.path);
+        row.appendChild(cb);
+        const wrap = el('div', 'sname');
+        wrap.appendChild(el('div', null, c.name));
+        wrap.appendChild(el('div', 'spath', c.path));
+        row.appendChild(wrap);
+        body.appendChild(row);
+      }
+    }
+  }, [
+    { label: 'Cancel', onClick: (close) => close() },
+    {
+      label: 'Add',
+      cls: 'primary-btn',
+      onClick: async (close) => {
+        const manualPath = $('#modal-body')._manualInput.value.trim();
+        const paths = [...checked];
+        if (manualPath) paths.push(manualPath);
+        for (const p of paths) {
+          try { await api('/api/projects/add', { method: 'POST', body: { path: p } }); }
+          catch (err) { toast(err.message, true); }
+        }
+        await refreshState();
+        if (!state.activeId && state.projects.length) selectProject(state.projects[0].id);
+        close();
+      },
+    },
+  ]);
+}
+
+/* --------------------------------------------------------------- wiring */
+
+function wireSplitDivider() {
+  const divider = $('#split-divider');
+  const panes = $('#panes');
+  let dragging = false;
+
+  const move = (e) => {
+    if (!dragging) return;
+    const rect = panes.getBoundingClientRect();
+    const pct = ((e.clientX - rect.left) / rect.width) * 100;
+    state.splitPos = Math.min(85, Math.max(15, pct));
+    panes.style.setProperty('--split', state.splitPos + '%');
+  };
+  const stop = () => {
+    if (!dragging) return;
+    dragging = false;
+    panes.classList.remove('dragging');
+    localStorage.setItem('hangar.splitPos', String(Math.round(state.splitPos)));
+    refitTerminals();
+  };
+
+  divider.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    dragging = true;
+    panes.classList.add('dragging');
+  });
+  window.addEventListener('mousemove', move);
+  window.addEventListener('mouseup', stop);
+  divider.addEventListener('dblclick', () => {
+    state.splitPos = 55;
+    panes.style.setProperty('--split', '55%');
+    localStorage.setItem('hangar.splitPos', '55');
+    refitTerminals();
+  });
+}
+
+function wireUi() {
+  $('#filter').oninput = (e) => { state.filter = e.target.value; renderSidebar(); };
+  $('#btn-add').onclick = openAddDialog;
+  $('#empty-add').onclick = openAddDialog;
+  $('#btn-finder').onclick = () => {
+    const p = activeProject();
+    if (p) api('/api/reveal', { method: 'POST', body: { id: p.id, rel: '.' } });
+  };
+  $('#btn-palette').onclick = () => openPalette();
+  $('#btn-split').onclick = toggleSplit;
+  $('#btn-swap').onclick = swapSlots;
+
+  // clipboard
+  $('#profile-btn').onclick = toggleProfileMenu;
+
+  // run
+  $('#run-start').onclick = () => startRunTask(true);
+  $('#run-stop').onclick = stopRunTask;
+  $('#run-open').onclick = () => {
+    const task = activeRunTask();
+    if (task && task.url) api('/api/open-external', { method: 'POST', body: { url: task.url } }).catch((e) => toast(e.message, true));
+  };
+
+  // deploy
+  $('#deploy-dry').onclick = () => startDeploy(true);
+  $('#deploy-go').onclick = () => startDeploy(false);
+  $('#deploy-cancel').onclick = async () => {
+    if (!state.deploy.jobId) return;
+    await api('/api/deploy/cancel', { method: 'POST', body: { jobId: state.deploy.jobId } });
+    toast('Cancelling…');
+  };
+
+  // git
+  $('#git-refresh').onclick = loadGitStatus;
+  $('#git-stage-all').onclick = () => gitAction('Staged everything', () =>
+    api('/api/git/stage', { method: 'POST', body: { id: state.activeId, all: true } }).then((status) => ({ status })));
+  $('#git-unstage-all').onclick = () => gitAction('Unstaged everything', () => {
+    const paths = (state.git.status?.files || []).filter((f) => f.staged).map((f) => f.path);
+    if (!paths.length) return Promise.resolve({});
+    return api('/api/git/unstage', { method: 'POST', body: { id: state.activeId, paths } }).then((status) => ({ status }));
+  });
+  $('#git-pull').onclick = () => gitAction('Pulled', () =>
+    api('/api/git/pull', { method: 'POST', body: { id: state.activeId } }));
+  $('#git-push').onclick = () => gitAction('Pushed', () =>
+    api('/api/git/push', { method: 'POST', body: { id: state.activeId, branch: state.git.status?.branch } }));
+  $('#git-commit-btn').onclick = async () => {
+    const message = $('#git-message').value.trim();
+    if (!message) return toast('Write a commit message first', true);
+    const anyStaged = (state.git.status?.files || []).some((f) => f.staged);
+    if (!anyStaged && !confirm('Nothing is staged. Stage every change and commit it?')) return;
+    try {
+      const result = await api('/api/git/commit', {
+        method: 'POST',
+        body: { id: state.activeId, message, stageAll: !anyStaged },
+      });
+      state.git.status = result.status;
+      $('#git-message').value = '';
+      $('#git-diff').innerHTML = '';
+      renderGit();
+      toast('Committed');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  $('#git-message').onkeydown = (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('#git-commit-btn').click();
+  };
+
+  $('#clip-grab').onclick = grabClip;
+  $('#clip-new').onclick = () => openClipEditor(null);
+  $('#clips-toggle').onclick = () => {
+    state.clips.collapsed = !state.clips.collapsed;
+    localStorage.setItem('hangar.clipsCollapsed', state.clips.collapsed ? '1' : '0');
+    applyClipsCollapsed();
+  };
+  applyClipsCollapsed();
+
+  // Clicking inside a pane makes it the target for the next tab click.
+  $('#panes').addEventListener('mousedown', (e) => {
+    if (!state.split) return;
+    const pane = e.target.closest('.pane');
+    if (!pane) return;
+    const slot = pane.classList.contains('slot-b') ? 'b' : 'a';
+    if (slot !== state.focusedSlot) {
+      state.focusedSlot = slot;
+      state.activeTab = slotTab(slot);
+      renderPanes();
+    }
+  }, true);
+
+  wireSplitDivider();
+
+  $('#btn-collapse').onclick = () => {
+    state.collapsed = !state.collapsed;
+    localStorage.setItem('hangar.collapsed', state.collapsed ? '1' : '0');
+    applyCollapsed();
+    renderCodeServerPill();
+  };
+
+  // claude
+  $('#claude-version').onchange = (e) => $('#claude-custom').classList.toggle('hidden', e.target.value !== 'custom');
+  $('#claude-model').onchange = (e) => {
+    const custom = $('#claude-model-custom');
+    custom.classList.toggle('hidden', e.target.value !== 'custom');
+    if (e.target.value === 'custom') custom.focus();
+  };
+  $('#claude-start').onclick = () => startClaude(false);
+  $('#claude-restart').onclick = () => startClaude(true);
+
+  // files
+  $('#files-up').onclick = () => loadFiles(parentRel(state.files.rel));
+  $('#files-refresh').onclick = () => loadFiles(state.files.rel);
+  $('#files-hidden').onchange = (e) => { state.files.hidden = e.target.checked; loadFiles(state.files.rel); };
+
+  // todo
+  $('#todo-add').onclick = addTodo;
+  $('#todo-input').onkeydown = (e) => { if (e.key === 'Enter') addTodo(); };
+  $('#todo-show-done').onchange = (e) => { state.todo.showDone = e.target.checked; renderTodos(); };
+  $('#todo-clear').onclick = async () => {
+    const p = activeProject();
+    const data = await api('/api/todos/clear-done', { method: 'POST', body: { id: p.id } });
+    state.todo.items = data.items;
+    renderTodos();
+  };
+
+  // cpanel
+  $('#cpanel-external').onclick = () => {
+    const tab = currentCpanelTab();
+    if (tab) api('/api/open-external', { method: 'POST', body: { url: tab.url } }).catch((e) => toast(e.message, true));
+  };
+  $('#cpanel-reload').onclick = () => {
+    const p = activeProject();
+    const key = `${p.id}:${state.cpanel.activeIndex}`;
+    const host = state.cpanelHosts.get(key);
+    if (host) {
+      const frame = host.querySelector('iframe');
+      frame.src = frame.src;
+    }
+  };
+
+  // ftp
+  $('#ftp-local-up').onclick = () => loadFtpLocal(parentRel(state.ftp.localRel));
+  $('#ftp-remote-up').onclick = () => loadFtpRemote(parentRel(state.ftp.remoteRel));
+  const toggleAll = (side, navFn) => {
+    const items = state.ftp[side + 'Items'] || [];
+    const sel = state.ftp[side + 'Sel'];
+    if (sel.size === items.length && items.length) sel.clear();
+    else items.forEach((it) => sel.add(it.name));
+    renderFtpPane(side, items, navFn);
+  };
+  $('#ftp-local-all').onclick = () => toggleAll('local', (item) => loadFtpLocal(item.rel));
+  $('#ftp-remote-all').onclick = () => toggleAll('remote', (item) => {
+    const next = state.ftp.remoteRel === '.' || !state.ftp.remoteRel ? item.name : `${state.ftp.remoteRel}/${item.name}`;
+    loadFtpRemote(next);
+  });
+
+  $('#ftp-refresh').onclick = () => {
+    loadFtpLocal(state.ftp.localRel);
+    loadFtpRemote(state.ftp.remoteRel);
+  };
+  $('#ftp-test').onclick = async () => {
+    const p = activeProject();
+    try {
+      const r = await api('/api/ftp/test', { method: 'POST', body: { id: p.id } });
+      setFtpStatus(`Connected to ${r.host} in ${r.ms}ms — ${r.entries} items in ${r.root}`, 'ok');
+    } catch (err) {
+      setFtpStatus(err.message, 'bad');
+    }
+  };
+  $('#ftp-upload').onclick = () => {
+    const p = activeProject();
+    const items = ftpSelectedItems('local');
+    if (!items.length) return setFtpStatus('Tick some local files first.', 'bad');
+    ftpAction(`Uploading ${items.length} item(s)`, async () => {
+      const r = await api('/api/ftp/transfer', {
+        method: 'POST',
+        body: { id: p.id, direction: 'up', items, localRel: state.ftp.localRel, remoteRel: state.ftp.remoteRel },
+      });
+      await loadFtpRemote(state.ftp.remoteRel);
+      setFtpStatus(`Uploaded ${r.sent} file(s)${r.failed ? `, ${r.failed} failed` : ''}`, r.failed ? 'bad' : 'ok');
+      if (r.failed) toast(r.errors.join('\n'), true);
+    });
+  };
+  $('#ftp-download').onclick = () => {
+    const p = activeProject();
+    const items = ftpSelectedItems('remote');
+    if (!items.length) return setFtpStatus('Tick some remote files first.', 'bad');
+    ftpAction(`Downloading ${items.length} item(s)`, async () => {
+      const r = await api('/api/ftp/transfer', {
+        method: 'POST',
+        body: { id: p.id, direction: 'down', items, remoteRel: state.ftp.remoteRel, localRel: state.ftp.localRel },
+      });
+      await loadFtpLocal(state.ftp.localRel);
+      setFtpStatus(`Downloaded ${r.sent} file(s)${r.failed ? `, ${r.failed} failed` : ''}`, r.failed ? 'bad' : 'ok');
+      if (r.failed) toast(r.errors.join('\n'), true);
+    });
+  };
+  $('#ftp-mkdir').onclick = () => {
+    const p = activeProject();
+    const name = prompt('New remote folder name:');
+    if (!name) return;
+    ftpAction(`Creating ${name}`, async () => {
+      await api('/api/ftp/mkdir', { method: 'POST', body: { id: p.id, name, remoteRel: state.ftp.remoteRel } });
+      await loadFtpRemote(state.ftp.remoteRel);
+    });
+  };
+  $('#ftp-delete').onclick = () => {
+    const p = activeProject();
+    const items = ftpSelectedItems('remote');
+    if (!items.length) return setFtpStatus('Tick the remote items to delete.', 'bad');
+    if (!confirm(`Delete ${items.length} item(s) on the server? This cannot be undone.`)) return;
+    ftpAction(`Deleting ${items.length} item(s)`, async () => {
+      const r = await api('/api/ftp/delete', {
+        method: 'POST',
+        body: { id: p.id, items, remoteRel: state.ftp.remoteRel },
+      });
+      await loadFtpRemote(state.ftp.remoteRel);
+      setFtpStatus(`Deleted ${r.removed} item(s)${r.errors.length ? `, ${r.errors.length} failed` : ''}`, r.errors.length ? 'bad' : 'ok');
+    });
+  };
+
+  $('#modal-backdrop').onclick = (e) => { if (e.target.id === 'modal-backdrop') closeModal(); };
+
+  // Command palette input
+  $('#palette-input').addEventListener('input', () => { updatePaletteMode(); runPaletteQuery(); });
+  $('#palette-backdrop').addEventListener('mousedown', (e) => { if (e.target.id === 'palette-backdrop') closePalette(); });
+
+  document.addEventListener('keydown', (e) => {
+    // Palette owns the keyboard while open.
+    if (palette.open) {
+      if (e.key === 'Escape') { e.preventDefault(); return closePalette(); }
+      if (e.key === 'ArrowDown') { e.preventDefault(); return movePalette(1); }
+      if (e.key === 'ArrowUp') { e.preventDefault(); return movePalette(-1); }
+      if (e.key === 'Enter') { e.preventDefault(); return runPaletteItem(palette.sel); }
+      if ((e.ctrlKey && e.key === 'n')) { e.preventDefault(); return movePalette(1); }
+      if ((e.ctrlKey && e.key === 'p')) { e.preventDefault(); return movePalette(-1); }
+      if (e.key === 'Tab') {
+        // Drill into the selected item's group as a mode when it maps to one.
+        e.preventDefault();
+        const it = palette.items[palette.sel] && palette.items[palette.sel].it;
+        if (it && it.id.startsWith('project:')) enterPaletteMode('p ');
+        else if (it && it.id.startsWith('file:')) enterPaletteMode('@');
+        else movePalette(e.shiftKey ? -1 : 1);
+        return;
+      }
+      return;
+    }
+
+    const metaOnly = (e.metaKey && !e.ctrlKey);
+    if (metaOnly && e.key === 'k') { e.preventDefault(); return openPalette(); }
+    if (metaOnly && e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); return openPalette('>'); }
+
+    if (e.key === 'Escape') closeModal();
+
+    /*
+     * ⌘ only — never Ctrl. Terminals need Ctrl combos: Ctrl+[ IS Escape (how
+     * you interrupt Claude), Ctrl+B/Ctrl+K are line editing, Ctrl+\ quits.
+     * Treating Ctrl as a shortcut modifier swallowed all of them before they
+     * reached the pty.
+     */
+    const meta = e.metaKey && !e.ctrlKey;
+    if (!meta) return;
+    const target = e.target;
+    const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+
+    if (e.key >= '1' && e.key <= String(TABS.length)) {
+      e.preventDefault();
+      showTab(TABS[Number(e.key) - 1].id, e.altKey ? otherSlot() : state.focusedSlot);
+    }
+    if (e.key === '\\') {
+      e.preventDefault();
+      if (e.shiftKey) swapSlots();
+      else toggleSplit();
+    }
+    if (state.split && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.altKey) {
+      e.preventDefault();
+      state.focusedSlot = e.key === 'ArrowLeft' ? 'a' : 'b';
+      state.activeTab = slotTab(state.focusedSlot);
+      renderPanes();
+    }
+    if (e.key === 'b') {
+      e.preventDefault();
+      $('#btn-collapse').click();
+    }
+    if (e.key === 'f' && !typing) { e.preventDefault(); $('#filter').focus(); }
+    // ⌘⇧C saves the current system clipboard into this project's clips.
+    if (e.key.toLowerCase() === 'c' && e.shiftKey) { e.preventDefault(); grabClip(); }
+    if (e.key === '[' || e.key === ']') {
+      e.preventDefault();
+      const idx = state.projects.findIndex((p) => p.id === state.activeId);
+      if (idx < 0) return;
+      const next = e.key === ']' ? (idx + 1) % state.projects.length
+                                 : (idx - 1 + state.projects.length) % state.projects.length;
+      selectProject(state.projects[next].id);
+    }
+  });
+
+  window.addEventListener('resize', () => {
+    for (const entry of state.terms.values()) {
+      if (entry.host.classList.contains('active')) {
+        try { entry.fit.fit(); } catch (_) {}
+      }
+    }
+  });
+}
+
+/* =============================================================== command palette */
+
+/**
+ * Subsequence fuzzy match with scoring. Returns null when the query isn't a
+ * subsequence of the text; otherwise a score (higher = better) plus the matched
+ * character indices for highlighting. Rewards consecutive runs, matches at word
+ * boundaries (/, -, _, space, camelCase, or the start), and early matches.
+ */
+function fuzzy(query, text) {
+  if (!query) return { score: 0, hits: [] };
+  const q = query.toLowerCase();
+  const t = text.toLowerCase();
+  let qi = 0;
+  let score = 0;
+  let run = 0;
+  let lastMatch = -1;
+  const hits = [];
+
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] !== q[qi]) { run = 0; continue; }
+    hits.push(ti);
+    let pts = 1;
+    const prev = ti > 0 ? text[ti - 1] : '';
+    const boundary = ti === 0 || /[\/\-_. ]/.test(prev) || (prev >= 'a' && prev <= 'z' && text[ti] >= 'A' && text[ti] <= 'Z');
+    if (boundary) pts += 8;
+    if (lastMatch === ti - 1) { run++; pts += run * 4; } else run = 1;
+    if (ti < 12) pts += (12 - ti) * 0.4; // prefer early matches
+    score += pts;
+    lastMatch = ti;
+    qi++;
+  }
+  if (qi < q.length) return null;
+  // Prefer shorter targets and exact-ish matches.
+  score += Math.max(0, 20 - text.length) * 0.3;
+  if (t === q) score += 50;
+  else if (t.startsWith(q)) score += 16;
+  return { score, hits };
+}
+
+function highlight(text, hits) {
+  if (!hits || !hits.length) return document.createTextNode(text);
+  const frag = document.createDocumentFragment();
+  const set = new Set(hits);
+  let run = '';
+  let bold = false;
+  const flush = () => {
+    if (!run) return;
+    if (bold) { const b = document.createElement('b'); b.textContent = run; frag.appendChild(b); }
+    else frag.appendChild(document.createTextNode(run));
+    run = '';
+  };
+  for (let i = 0; i < text.length; i++) {
+    const isHit = set.has(i);
+    if (isHit !== bold) { flush(); bold = isHit; }
+    run += text[i];
+  }
+  flush();
+  return frag;
+}
+
+const palette = {
+  open: false,
+  mode: null,          // null | {key, label, prefix}
+  query: '',
+  items: [],           // current result list
+  sel: 0,
+  fileCache: { id: null, files: [] },
+  recent: JSON.parse(localStorage.getItem('hangar.palRecent') || '{}'),
+  token: 0,
+};
+
+const PAL_MODES = {
+  '>': { key: 'command', label: 'Commands' },
+  'p ': { key: 'project', label: 'Projects' },
+  '@': { key: 'file', label: 'Files' },
+  'c ': { key: 'clip', label: 'Clipboard' },
+  't ': { key: 'todo', label: 'Todo' },
+};
+
+function bumpRecent(id) {
+  palette.recent[id] = (palette.recent[id] || 0) + 1;
+  // Keep the map from growing forever.
+  const entries = Object.entries(palette.recent).sort((a, b) => b[1] - a[1]).slice(0, 60);
+  palette.recent = Object.fromEntries(entries);
+  localStorage.setItem('hangar.palRecent', JSON.stringify(palette.recent));
+}
+
+const svgMini = (name) => {
+  const s = svgIcon(name);
+  return s;
+};
+
+/** Every action the palette can run, assembled fresh so it reflects context. */
+function buildCommands() {
+  const p = activeProject();
+  const cmds = [];
+  const add = (c) => cmds.push(c);
+
+  // Tabs (only those visible for this project)
+  if (p) {
+    for (const tab of TABS.filter((t) => tabsFor(p.id).includes(t.id))) {
+      add({
+        id: `tab:${tab.id}`, title: `Go to ${tab.label}`, group: 'Navigation',
+        icon: tab.id, hint: `⌘${TABS.findIndex((x) => x.id === tab.id) + 1}`,
+        run: () => showTab(tab.id, state.focusedSlot),
+      });
+    }
+    add({ id: 'tab:other', title: 'Open tab in the other pane…', group: 'Navigation', icon: 'run',
+      run: () => enterPaletteMode('>', 'send ') });
+  }
+
+  // View
+  add({ id: 'view:split', title: state.split ? 'Turn off split view' : 'Split view', group: 'View',
+    icon: 'files', hint: '⌘\\', run: toggleSplit });
+  if (state.split) add({ id: 'view:swap', title: 'Swap panes', group: 'View', icon: 'files', hint: '⌘⇧\\', run: swapSlots });
+  add({ id: 'view:sidebar', title: state.collapsed ? 'Expand sidebar' : 'Collapse sidebar', group: 'View',
+    icon: 'files', hint: '⌘B', run: () => $('#btn-collapse').click() });
+  add({ id: 'view:reload', title: 'Reload window', group: 'View', icon: 'run', run: () => location.reload() });
+
+  // Themes
+  for (const t of THEMES) add({
+    id: `theme:${t.id}`, title: `Theme: ${t.label}`, group: 'Theme', icon: 'settings',
+    sub: currentThemeId() === t.id ? 'current' : '', run: () => applyTheme(t.id),
+  });
+
+  // Profiles
+  for (const prof of state.profiles.profiles || []) add({
+    id: `profile:${prof.id}`, title: `Profile: ${prof.name}`, group: 'Profiles', icon: 'settings',
+    sub: prof.id === state.profiles.active ? 'active' : `${prof.projects} projects`,
+    run: () => switchProfile(prof.id),
+  });
+
+  if (!p) return cmds;
+
+  // Project-scoped actions
+  add({ id: 'act:finder', title: 'Reveal project in Finder', group: 'Project', icon: 'files',
+    run: () => api('/api/reveal', { method: 'POST', body: { id: p.id, rel: '.' } }) });
+  add({ id: 'act:add', title: 'Add projects…', group: 'Project', icon: 'files', run: openAddDialog });
+  add({ id: 'act:settings', title: 'Project settings', group: 'Project', icon: 'settings', run: () => showTab('settings') });
+
+  // Claude
+  add({ id: 'claude:start', title: 'Claude: Start / focus', group: 'Claude', icon: 'claude',
+    run: () => { showTab('claude'); startClaude(false); } });
+  add({ id: 'claude:restart', title: 'Claude: Restart session', group: 'Claude', icon: 'claude',
+    run: () => { showTab('claude'); startClaude(true); } });
+
+  const meta = state.meta[p.id] || { tabs: {}, caps: {} };
+
+  // Git
+  if (meta.tabs.git) {
+    add({ id: 'git:open', title: 'Git: Status', group: 'Git', icon: 'git', run: () => showTab('git') });
+    add({ id: 'git:pull', title: 'Git: Pull', group: 'Git', icon: 'git', run: () => { showTab('git'); setTimeout(() => $('#git-pull').click(), 200); } });
+    add({ id: 'git:push', title: 'Git: Push', group: 'Git', icon: 'git', run: () => { showTab('git'); setTimeout(() => $('#git-push').click(), 200); } });
+    add({ id: 'git:stageall', title: 'Git: Stage all changes', group: 'Git', icon: 'git', run: () => { showTab('git'); setTimeout(() => $('#git-stage-all').click(), 200); } });
+    add({ id: 'git:commit', title: 'Git: Commit…', group: 'Git', icon: 'git', run: () => { showTab('git'); setTimeout(() => $('#git-message').focus(), 250); } });
+  }
+
+  // Run tasks
+  if (meta.tabs.run) {
+    for (const task of state.run.tasks.length ? state.run.tasks : []) {
+      add({ id: `run:${task.id}`, title: `Run: ${task.label}`, group: 'Run', icon: 'run',
+        sub: task.running ? 'running' : task.command,
+        run: () => { showTab('run'); state.run.activeId = task.id; renderRunBar(); showRunTask(); startRunTask(false); } });
+    }
+    add({ id: 'run:open', title: 'Run: open tab', group: 'Run', icon: 'run', run: () => showTab('run') });
+  }
+
+  // Deploy
+  if (meta.tabs.deploy) {
+    add({ id: 'deploy:dry', title: 'Deploy: Dry run', group: 'Deploy', icon: 'deploy', run: () => { showTab('deploy'); setTimeout(() => startDeploy(true), 200); } });
+    add({ id: 'deploy:go', title: 'Deploy: Deploy now', group: 'Deploy', icon: 'deploy', run: () => { showTab('deploy'); setTimeout(() => startDeploy(false), 200); } });
+  }
+
+  // cPanel subtabs
+  for (const [i, tab] of (p.cpanelTabs || []).entries()) add({
+    id: `cpanel:${i}`, title: `cPanel: ${tab.label}`, group: 'cPanel', icon: 'cpanel', sub: tab.url,
+    run: () => { showTab('cpanel'); state.cpanel.activeIndex = i; showCpanel(p); },
+  });
+
+  // Clipboard + Todo shortcuts
+  add({ id: 'clip:grab', title: 'Clipboard: Save current clipboard', group: 'Clipboard', icon: 'files', hint: '⌘⇧C', run: grabClip });
+  add({ id: 'clip:new', title: 'Clipboard: New clip…', group: 'Clipboard', icon: 'files', run: () => openClipEditor(null) });
+  add({ id: 'todo:add', title: 'Todo: Add task…', group: 'Todo', icon: 'todo', run: () => { showTab('todo'); setTimeout(() => $('#todo-input').focus(), 200); } });
+
+  return cmds;
+}
+
+/* -------- providers per mode -------- */
+
+function providerProjects(query) {
+  return state.projects.map((p) => ({
+    id: `project:${p.id}`, title: p.name, group: 'Projects', icon: 'files',
+    sub: tildePath(p.path), _text: p.name + ' ' + p.path,
+    run: () => selectProject(p.id),
+  }));
+}
+
+function providerClips(query) {
+  return (state.clips.items || []).map((c) => ({
+    id: `clip:${c.id}`, title: clipLabel(c), group: 'Clipboard', icon: 'files',
+    sub: (c.pinned ? '★ ' : '') + `${String(c.text).split('\n').length} line(s)`,
+    run: () => copyClip(c, String(c.text).split('\n').length),
+  }));
+}
+
+function providerTodos(query) {
+  return (state.todo.items || []).map((t) => ({
+    id: `todo:${t.id}`, title: t.text, group: 'Todo', icon: 'todo',
+    sub: t.done ? 'done' : (t.priority ? 'priority' : 'open'),
+    run: () => { showTab('todo'); patchTodo(t.id, { done: !t.done }); },
+  }));
+}
+
+async function providerFiles(query) {
+  const p = activeProject();
+  if (!p) return [];
+  if (palette.fileCache.id !== p.id) {
+    try {
+      const data = await api(`/api/files/flat?id=${encodeURIComponent(p.id)}`);
+      palette.fileCache = { id: p.id, files: data.files };
+    } catch (_) {
+      palette.fileCache = { id: p.id, files: [] };
+    }
+  }
+  return palette.fileCache.files.map((rel) => ({
+    id: `file:${rel}`, title: rel.split('/').pop(), group: 'Files', icon: 'files',
+    sub: rel, _text: rel,
+    run: () => openFileFromPalette(rel),
+  }));
+}
+
+function openFileFromPalette(rel) {
+  const p = activeProject();
+  const dir = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '.';
+  showTab('files', state.focusedSlot);
+  loadFiles(dir).then(() => {
+    const name = rel.split('/').pop();
+    const rows = [...document.querySelectorAll('#file-list .file-row')];
+    const row = rows.find((r) => r.textContent.includes(name));
+    if (row) row.click();
+  });
+}
+
+/* -------- palette engine -------- */
+
+function openPalette(prefill) {
+  palette.open = true;
+  palette.mode = null;
+  $('#palette-backdrop').classList.remove('hidden');
+  const input = $('#palette-input');
+  input.value = prefill || '';
+  updatePaletteMode();
+  input.focus();
+  runPaletteQuery();
+}
+
+function closePalette() {
+  palette.open = false;
+  $('#palette-backdrop').classList.add('hidden');
+}
+
+function enterPaletteMode(prefix, prefill) {
+  const input = $('#palette-input');
+  input.value = prefix + (prefill || '');
+  updatePaletteMode();
+  runPaletteQuery();
+  input.focus();
+}
+
+/** Reads any active prefix (>, @, p, c, t) and shows the mode chip. */
+function updatePaletteMode() {
+  const raw = $('#palette-input').value;
+  palette.mode = null;
+  for (const [prefix, mode] of Object.entries(PAL_MODES)) {
+    if (raw.startsWith(prefix)) { palette.mode = { ...mode, prefix }; break; }
+  }
+  const chip = $('#palette-mode');
+  chip.classList.toggle('hidden', !palette.mode);
+  if (palette.mode) chip.textContent = palette.mode.label;
+}
+
+async function runPaletteQuery() {
+  const raw = $('#palette-input').value;
+  const mode = palette.mode;
+  const q = mode ? raw.slice(mode.prefix.length) : raw;
+  palette.query = q;
+
+  if (raw === '?') return renderPaletteHelp();
+
+  const myToken = ++palette.token;
+  let pool = [];
+
+  if (!mode) {
+    // Global: commands + projects + (if there's a query) files.
+    pool = [...buildCommands(), ...providerProjects(q)];
+    if (q.length >= 2) {
+      const files = await providerFiles(q);
+      if (myToken !== palette.token) return;
+      pool = pool.concat(files);
+    }
+  } else if (mode.key === 'command') {
+    pool = buildCommands();
+  } else if (mode.key === 'project') {
+    pool = providerProjects(q);
+  } else if (mode.key === 'file') {
+    pool = await providerFiles(q);
+    if (myToken !== palette.token) return;
+  } else if (mode.key === 'clip') {
+    pool = providerClips(q);
+  } else if (mode.key === 'todo') {
+    pool = providerTodos(q);
+  }
+
+  let items;
+  if (!q) {
+    // No query: recency-ranked, capped.
+    items = pool
+      .map((it) => ({ it, hits: [], score: (palette.recent[it.id] || 0) * 100 }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 40);
+  } else {
+    items = [];
+    for (const it of pool) {
+      const m = fuzzy(q, it._text || it.title);
+      if (m) {
+        // Fuzzy against the visible title too, so highlights land there.
+        const titleMatch = fuzzy(q, it.title) || { hits: [] };
+        items.push({ it, hits: titleMatch.hits, score: m.score + (palette.recent[it.id] || 0) * 6 });
+      }
+    }
+    items.sort((a, b) => b.score - a.score);
+    items = items.slice(0, 50);
+  }
+
+  palette.items = items;
+  palette.sel = 0;
+  renderPalette();
+}
+
+function renderPaletteHelp() {
+  const box = $('#palette-results');
+  box.innerHTML = '';
+  const rows = [
+    ['(type)', 'Search commands, projects and files at once'],
+    ['>', 'Commands only'],
+    ['p ', 'Jump to a project'],
+    ['@', 'Find a file in this project'],
+    ['c ', 'Search this project’s clips'],
+    ['t ', 'Search this project’s todos'],
+  ];
+  const g = el('div', 'pal-group', 'Modes — type a prefix');
+  box.appendChild(g);
+  for (const [k, v] of rows) {
+    const item = el('div', 'pal-item');
+    item.appendChild(el('span', 'pal-hint', k.trim() || '…'));
+    const body = el('div', 'pal-body');
+    body.appendChild(el('div', 'pal-title', v));
+    item.appendChild(body);
+    item.onclick = () => enterPaletteMode(k === '(type)' ? '' : k);
+    box.appendChild(item);
+  }
+}
+
+function renderPalette() {
+  const box = $('#palette-results');
+  box.innerHTML = '';
+  $('#palette-hint').textContent = palette.items.length ? `${palette.items.length} result${palette.items.length === 1 ? '' : 's'}` : '';
+
+  if (!palette.items.length) {
+    box.appendChild(el('div', 'pal-empty', palette.query ? 'No matches' : 'Start typing…'));
+    return;
+  }
+
+  let lastGroup = null;
+  palette.items.forEach((entry, idx) => {
+    const it = entry.it;
+    if (it.group && it.group !== lastGroup) {
+      box.appendChild(el('div', 'pal-group', it.group));
+      lastGroup = it.group;
+    }
+    const row = el('div', 'pal-item' + (idx === palette.sel ? ' sel' : ''));
+    row.dataset.idx = idx;
+
+    const icon = el('span', 'pal-icon');
+    if (it.icon && ICONS[it.icon]) icon.appendChild(svgMini(it.icon));
+    else icon.textContent = '›';
+    row.appendChild(icon);
+
+    const body = el('div', 'pal-body');
+    const title = el('div', 'pal-title');
+    title.appendChild(highlight(it.title, entry.hits));
+    body.appendChild(title);
+    if (it.sub) body.appendChild(el('div', 'pal-sub', it.sub));
+    row.appendChild(body);
+
+    if (it.hint) row.appendChild(el('span', 'pal-hint', it.hint));
+
+    row.onmousemove = () => { if (palette.sel !== idx) { palette.sel = idx; paintSelection(); } };
+    row.onclick = () => runPaletteItem(idx);
+    box.appendChild(row);
+  });
+  scrollSelIntoView();
+}
+
+function paintSelection() {
+  document.querySelectorAll('#palette-results .pal-item').forEach((r) => {
+    r.classList.toggle('sel', Number(r.dataset.idx) === palette.sel);
+  });
+  scrollSelIntoView();
+}
+
+function scrollSelIntoView() {
+  const sel = document.querySelector(`#palette-results .pal-item[data-idx="${palette.sel}"]`);
+  if (sel) sel.scrollIntoView({ block: 'nearest' });
+}
+
+function movePalette(delta) {
+  if (!palette.items.length) return;
+  palette.sel = (palette.sel + delta + palette.items.length) % palette.items.length;
+  paintSelection();
+}
+
+function runPaletteItem(idx) {
+  const entry = palette.items[idx];
+  if (!entry) return;
+  bumpRecent(entry.it.id);
+  closePalette();
+  try { entry.it.run(); } catch (err) { toast(err.message, true); }
+}
+
+boot().catch((err) => {
+  document.body.innerHTML = `<div class="empty active"><h1>Hangar failed to start</h1><p>${err.message}</p></div>`;
+});

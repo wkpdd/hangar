@@ -1,0 +1,911 @@
+'use strict';
+
+const express = require('express');
+const http = require('http');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { spawn, spawnSync } = require('child_process');
+const { WebSocketServer } = require('ws');
+
+const config = require('./config');
+const { PtyManager, shellEnv, defaultShell } = require('./ptyman');
+const { CodeServer } = require('./codeserver');
+const todos = require('./todos');
+const clips = require('./clips');
+const profiles = require('./profiles');
+const capabilities = require('./capabilities');
+const git = require('./git');
+const deploy = require('./deploy');
+const secrets = require('./secrets');
+const ftp = require('./ftp');
+
+const PORT = Number(process.env.HANGAR_PORT || 7788);
+const CODE_PORT = Number(process.env.HANGAR_CODE_PORT || 7789);
+
+const app = express();
+app.use(express.json({ limit: '2mb' }));
+app.use(express.static(path.join(__dirname, 'public')));
+app.use('/vendor/xterm', express.static(path.join(__dirname, '..', 'node_modules', '@xterm', 'xterm')));
+app.use('/vendor/addon-fit', express.static(path.join(__dirname, '..', 'node_modules', '@xterm', 'addon-fit')));
+app.use('/vendor/addon-web-links', express.static(path.join(__dirname, '..', 'node_modules', '@xterm', 'addon-web-links')));
+
+const ptys = new PtyManager();
+const codeServer = new CodeServer(CODE_PORT);
+
+// ---------------------------------------------------------------- projects
+
+function getProject(id) {
+  return config.load().projects.find((p) => p.id === id);
+}
+
+/** Detected capabilities + resolved tab visibility, per project. */
+function projectMeta(projects) {
+  const out = {};
+  for (const p of projects) {
+    const caps = capabilities.detect(p);
+    out[p.id] = { caps, tabs: capabilities.visibleTabs(p, caps) };
+  }
+  return out;
+}
+
+app.get('/api/state', (req, res) => {
+  const cfg = config.load();
+  res.json({
+    projects: cfg.projects,
+    meta: projectMeta(cfg.projects),
+    devRoot: cfg.devRoot,
+    codeServer: codeServer.info(),
+    sessions: ptys.status(),
+    claude: claudeInfo(),
+    configFile: config.configFile(),
+    profiles: profiles.list(),
+    home: os.homedir(),
+    todoCounts: todos.counts(cfg.projects.map((p) => p.id)),
+    clipCounts: clips.counts(cfg.projects.map((p) => p.id)),
+    ftpSaved: Object.fromEntries(
+      cfg.projects.map((p) => [p.id, secrets.hasPassword(p.id, p.ftp && p.ftp.user)])
+    ),
+  });
+});
+
+app.get('/api/scan', (req, res) => {
+  res.json({ candidates: config.scan(config.load()) });
+});
+
+app.post('/api/projects', (req, res) => {
+  const cfg = config.load();
+  const incoming = Array.isArray(req.body.projects) ? req.body.projects : [];
+  const byId = new Map(cfg.projects.map((p) => [p.id, p]));
+  cfg.projects = incoming.map((p) => config.normalizeProject(p, byId.get(p.id)));
+  if (req.body.devRoot) cfg.devRoot = req.body.devRoot;
+  config.save(cfg);
+  res.json({ projects: cfg.projects, devRoot: cfg.devRoot });
+});
+
+app.post('/api/projects/add', (req, res) => {
+  const cfg = config.load();
+  const dir = String(req.body.path || '').replace(/^~/, os.homedir());
+  if (!dir || !fs.existsSync(dir)) {
+    return res.status(400).json({ error: 'Path does not exist: ' + dir });
+  }
+  if (cfg.projects.some((p) => p.path === dir)) {
+    return res.status(409).json({ error: 'Project already added' });
+  }
+  const project = config.normalizeProject({ ...req.body, path: dir });
+  cfg.projects.push(project);
+  config.save(cfg);
+  res.json({ project, projects: cfg.projects });
+});
+
+app.delete('/api/projects/:id', (req, res) => {
+  const cfg = config.load();
+  const project = cfg.projects.find((p) => p.id === req.params.id);
+  cfg.projects = cfg.projects.filter((p) => p.id !== req.params.id);
+  config.save(cfg);
+  if (project) {
+    ptys.close(sessionKey(project.id, 'terminal'));
+    ptys.close(sessionKey(project.id, 'claude'));
+  }
+  res.json({ projects: cfg.projects });
+});
+
+// ---------------------------------------------------------------- claude
+
+function claudeInfo() {
+  let version = null;
+  let binary = null;
+  try {
+    const which = spawnSync('/bin/zsh', ['-lc', 'command -v claude'], { encoding: 'utf8' });
+    binary = (which.stdout || '').trim() || null;
+    if (binary) {
+      const v = spawnSync('/bin/zsh', ['-lc', 'claude --version'], { encoding: 'utf8' });
+      version = (v.stdout || '').trim() || null;
+    }
+  } catch (_) {}
+  return {
+    binary,
+    version,
+    models: [
+      { id: 'default', label: 'Default (account setting)' },
+      { id: 'opus', label: 'Opus' },
+      { id: 'opus[1m]', label: 'Opus · 1M context' },
+      { id: 'sonnet', label: 'Sonnet' },
+      { id: 'sonnet[1m]', label: 'Sonnet · 1M context' },
+      { id: 'haiku', label: 'Haiku' },
+      { id: 'custom', label: 'Custom model name…' },
+    ],
+    efforts: [
+      { id: 'default', label: 'Effort: default' },
+      { id: 'low', label: 'Effort: low' },
+      { id: 'medium', label: 'Effort: medium' },
+      { id: 'high', label: 'Effort: high' },
+      { id: 'xhigh', label: 'Effort: xhigh' },
+      { id: 'max', label: 'Effort: max' },
+    ],
+    permissionModes: [
+      { id: 'default', label: 'Permissions: default' },
+      { id: 'acceptEdits', label: 'Permissions: accept edits' },
+      { id: 'auto', label: 'Permissions: auto' },
+      { id: 'plan', label: 'Permissions: plan mode' },
+      { id: 'dontAsk', label: 'Permissions: don’t ask' },
+    ],
+    versions: [
+      { id: 'installed', label: version ? `Installed — ${version}` : 'Installed' },
+      { id: 'latest', label: 'npx @latest' },
+      { id: 'custom', label: 'npx pinned version…' },
+    ],
+  };
+}
+
+function buildClaudeCommand(opts) {
+  const args = [];
+  const version = opts.version || 'installed';
+  let file;
+  if (version === 'installed') {
+    file = 'claude';
+  } else {
+    const pkg = version === 'latest'
+      ? '@anthropic-ai/claude-code@latest'
+      : `@anthropic-ai/claude-code@${opts.customVersion || 'latest'}`;
+    file = 'npx';
+    args.push('-y', pkg);
+  }
+  const model = opts.model === 'custom' ? (opts.customModel || '').trim() : opts.model;
+  if (model && model !== 'default') args.push('--model', model);
+  if (opts.effort && opts.effort !== 'default') args.push('--effort', opts.effort);
+  if (opts.permissionMode && opts.permissionMode !== 'default') args.push('--permission-mode', opts.permissionMode);
+  if (opts.resume) args.push('--continue');
+  if (opts.extraArgs) args.push(...String(opts.extraArgs).split(/\s+/).filter(Boolean));
+  return { file, args };
+}
+
+// ---------------------------------------------------------------- files
+
+function safeJoin(root, rel) {
+  const target = path.resolve(root, rel || '.');
+  const rootResolved = path.resolve(root);
+  if (target !== rootResolved && !target.startsWith(rootResolved + path.sep)) {
+    throw new Error('Path escapes project root');
+  }
+  return target;
+}
+
+const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build', '.DS_Store', 'vendor', '__pycache__', '.venv']);
+
+app.get('/api/files', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  let dir;
+  try {
+    dir = safeJoin(project.path, req.query.rel || '.');
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  const showHidden = req.query.hidden === '1';
+  const items = entries
+    .filter((e) => showHidden || !e.name.startsWith('.'))
+    .map((e) => {
+      const full = path.join(dir, e.name);
+      let size = 0;
+      let mtime = 0;
+      try {
+        const st = fs.statSync(full);
+        size = st.size;
+        mtime = st.mtimeMs;
+      } catch (_) {}
+      return {
+        name: e.name,
+        dir: e.isDirectory(),
+        rel: path.relative(project.path, full),
+        size,
+        mtime,
+        skip: e.isDirectory() && SKIP_DIRS.has(e.name),
+      };
+    })
+    .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1));
+  res.json({ rel: path.relative(project.path, dir), items });
+});
+
+/** Flat, capped list of files for the command palette's fuzzy file finder. */
+const FLAT_SKIP = new Set(['.git', 'node_modules', '.next', 'dist', 'build', 'vendor', '__pycache__', '.venv', '.cache']);
+const FLAT_LIMIT = 6000;
+
+app.get('/api/files/flat', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  const root = project.path;
+  const out = [];
+  const stack = [''];
+  try {
+    while (stack.length && out.length < FLAT_LIMIT) {
+      const rel = stack.pop();
+      const entries = fs.readdirSync(path.join(root, rel), { withFileTypes: true });
+      for (const e of entries) {
+        if (e.name.startsWith('.') && e.name !== '.env') continue;
+        const childRel = rel ? `${rel}/${e.name}` : e.name;
+        if (e.isDirectory()) {
+          if (!FLAT_SKIP.has(e.name)) stack.push(childRel);
+        } else if (e.isFile()) {
+          out.push(childRel);
+          if (out.length >= FLAT_LIMIT) break;
+        }
+      }
+    }
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  res.json({ files: out, capped: out.length >= FLAT_LIMIT });
+});
+
+const TEXT_LIMIT = 512 * 1024;
+
+app.get('/api/file', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  let file;
+  try {
+    file = safeJoin(project.path, req.query.rel);
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  try {
+    const st = fs.statSync(file);
+    if (st.size > TEXT_LIMIT) {
+      return res.json({ tooLarge: true, size: st.size });
+    }
+    const buf = fs.readFileSync(file);
+    if (buf.includes(0)) return res.json({ binary: true, size: st.size });
+    res.json({ content: buf.toString('utf8'), size: st.size });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/reveal', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  let target;
+  try {
+    target = safeJoin(project.path, req.body.rel || '.');
+  } catch (err) {
+    return res.status(400).json({ error: err.message });
+  }
+  spawn('open', ['-R', target], { detached: true, stdio: 'ignore' }).unref();
+  res.json({ ok: true });
+});
+
+app.post('/api/open-external', (req, res) => {
+  const url = String(req.body.url || '');
+  if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Only http(s) URLs' });
+  spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- profiles
+
+app.get('/api/profiles', (req, res) => res.json(profiles.list()));
+
+app.post('/api/profiles', (req, res) => {
+  try {
+    const created = profiles.create(req.body.name, req.body.copyFrom);
+    if (req.body.activate) profiles.activate(created.id);
+    res.json({ ...profiles.list(), created });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/profiles/activate', (req, res) => {
+  try {
+    profiles.activate(req.body.id);
+    // Sessions belong to the profile that started them; leave them running but
+    // detached, since project ids are unique per profile.
+    res.json(profiles.list());
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/profiles/:id', (req, res) => {
+  try {
+    profiles.rename(req.params.id, req.body.name);
+    res.json(profiles.list());
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/profiles/:id', (req, res) => {
+  try {
+    profiles.remove(req.params.id);
+    res.json(profiles.list());
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/profiles/:id/export', (req, res) => {
+  try {
+    res.json(profiles.exportProfile(req.params.id));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/profiles/import', (req, res) => {
+  try {
+    const created = profiles.importProfile(req.body.bundle, req.body.name);
+    res.json({ ...profiles.list(), created });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------- todos
+
+app.get('/api/todos', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: todos.load(project.id) });
+});
+
+app.post('/api/todos', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  const { items, item } = todos.add(project.id, req.body.text, req.body.priority);
+  if (!item) return res.status(400).json({ error: 'Empty task' });
+  res.json({ items });
+});
+
+app.patch('/api/todos/:todoId', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: todos.update(project.id, req.params.todoId, req.body) });
+});
+
+app.delete('/api/todos/:todoId', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: todos.remove(project.id, req.params.todoId) });
+});
+
+app.post('/api/todos/clear-done', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: todos.clearDone(project.id) });
+});
+
+app.post('/api/todos/reorder', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: todos.reorder(project.id, req.body.order || []) });
+});
+
+// ---------------------------------------------------------------- deploy
+
+app.post('/api/deploy/run', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  const job = deploy.start(project, {
+    dryRun: !!req.body.dryRun,
+    deleteExtra: !!req.body.deleteExtra,
+  });
+  res.json({ jobId: job.id });
+});
+
+app.get('/api/deploy/job', (req, res) => {
+  const job = deploy.getJob(req.query.jobId);
+  if (!job) return res.status(404).json({ error: 'Unknown job' });
+  res.json({
+    id: job.id,
+    type: job.type,
+    dryRun: job.dryRun,
+    status: job.status,
+    stats: job.stats,
+    error: job.error,
+    log: job.log.slice(-400),
+    files: job.files.slice(0, 800),
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+  });
+});
+
+app.post('/api/deploy/cancel', (req, res) => {
+  deploy.cancel(req.body.jobId);
+  res.json({ ok: true });
+});
+
+app.get('/api/deploy/history', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: deploy.readHistory(project.id), defaultExcludes: deploy.DEFAULT_EXCLUDES });
+});
+
+// ---------------------------------------------------------------- run tasks
+
+/** Detected tasks plus the project's own commands, with live session state. */
+function runTasks(project) {
+  const caps = capabilities.detect(project);
+  const custom = (project.runCommands || []).map((c) => ({
+    id: `custom:${c.id}`,
+    label: c.label,
+    command: c.command,
+    kind: 'custom',
+  }));
+  const all = [...caps.tasks, ...custom];
+  const sessions = ptys.status();
+  return all.map((task) => {
+    const state = sessions[sessionKey(project.id, `run:${task.id}`)];
+    return { ...task, running: !!(state && state.alive), url: state ? state.url : null };
+  });
+}
+
+app.get('/api/run/tasks', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ tasks: runTasks(project) });
+});
+
+app.post('/api/run/stop', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  ptys.close(sessionKey(project.id, `run:${req.body.taskId}`));
+  res.json({ tasks: runTasks(project) });
+});
+
+// ---------------------------------------------------------------- git
+
+/** Every git route resolves the project first and reports failures as text. */
+function gitRoute(handler) {
+  return async (req, res) => {
+    const project = getProject((req.body && req.body.id) || req.query.id);
+    if (!project) return res.status(404).json({ error: 'Unknown project' });
+    try {
+      res.json(await handler(project.path, req));
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  };
+}
+
+app.get('/api/git/status', gitRoute(async (cwd) => git.status(cwd)));
+
+app.get('/api/git/diff', gitRoute(async (cwd, req) => ({
+  diff: await git.diff(cwd, req.query.path, req.query.staged === '1'),
+})));
+
+app.get('/api/git/log', gitRoute(async (cwd, req) => ({
+  commits: await git.log(cwd, Math.min(Number(req.query.limit) || 25, 100)),
+})));
+
+app.get('/api/git/branches', gitRoute(async (cwd) => ({ branches: await git.branches(cwd) })));
+
+app.post('/api/git/stage', gitRoute(async (cwd, req) => {
+  const paths = req.body.paths || [];
+  if (req.body.all) await git.stageAll(cwd);
+  else if (paths.length) await git.stage(cwd, paths);
+  return git.status(cwd);
+}));
+
+app.post('/api/git/unstage', gitRoute(async (cwd, req) => {
+  const paths = req.body.paths || [];
+  if (paths.length) await git.unstage(cwd, paths);
+  return git.status(cwd);
+}));
+
+app.post('/api/git/commit', gitRoute(async (cwd, req) => {
+  const message = String(req.body.message || '').trim();
+  if (!message) throw new Error('Write a commit message first');
+  if (req.body.stageAll) await git.stageAll(cwd);
+  const out = await git.commit(cwd, message);
+  return { output: out, status: await git.status(cwd) };
+}));
+
+app.post('/api/git/pull', gitRoute(async (cwd) => ({
+  output: await git.pull(cwd),
+  status: await git.status(cwd),
+})));
+
+app.post('/api/git/push', gitRoute(async (cwd, req) => {
+  let output;
+  try {
+    output = await git.push(cwd);
+  } catch (err) {
+    // A brand-new branch has no upstream yet; set it on first push.
+    if (/no upstream branch/i.test(err.message) && req.body.branch) {
+      output = await git.pushSetUpstream(cwd, req.body.branch);
+    } else {
+      throw err;
+    }
+  }
+  return { output, status: await git.status(cwd) };
+}));
+
+app.post('/api/git/checkout', gitRoute(async (cwd, req) => {
+  await git.checkout(cwd, String(req.body.branch || ''));
+  return git.status(cwd);
+}));
+
+// ---------------------------------------------------------------- clips
+
+app.get('/api/clips', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: clips.load(project.id) });
+});
+
+app.post('/api/clips', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  // No text supplied means "save whatever is on the system clipboard now".
+  const text = typeof req.body.text === 'string' && req.body.text.length
+    ? req.body.text
+    : clips.readSystem();
+  const { items, item } = clips.add(project.id, text, req.body.label);
+  if (!item) return res.status(400).json({ error: 'Clipboard is empty' });
+  res.json({ items, item });
+});
+
+app.patch('/api/clips/:clipId', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: clips.update(project.id, req.params.clipId, req.body) });
+});
+
+app.delete('/api/clips/:clipId', (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  res.json({ items: clips.remove(project.id, req.params.clipId) });
+});
+
+app.post('/api/clips/copy', (req, res) => {
+  const ok = clips.writeSystem(String(req.body.text || ''));
+  if (!ok) return res.status(500).json({ error: 'Could not write to the clipboard' });
+  res.json({ ok: true });
+});
+
+// ---------------------------------------------------------------- ftp
+
+app.post('/api/ftp/password', (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  const user = req.body.user || (project.ftp && project.ftp.user);
+  if (req.body.clear) {
+    secrets.deletePassword(project.id, user);
+    return res.json({ saved: false });
+  }
+  const result = secrets.setPassword(project.id, user, String(req.body.password || ''));
+  if (!result.ok) return res.status(400).json({ error: result.error });
+  res.json({ saved: true });
+});
+
+app.get('/api/ftp/list', async (req, res) => {
+  const project = getProject(req.query.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  try {
+    const result = await ftp.withConnection(project, async (client, cfg) => {
+      const dir = ftp.safeRemote(cfg, req.query.rel || '.');
+      const entries = await client.list(dir);
+      return {
+        rel: dir.slice(ftp.joinRemote(cfg.rootPath).length).replace(/^\//, ''),
+        path: dir,
+        items: entries
+          .filter((e) => e.name !== '.' && e.name !== '..')
+          .sort((a, b) => (a.dir === b.dir ? a.name.localeCompare(b.name) : a.dir ? -1 : 1)),
+      };
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/ftp/test', async (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  try {
+    res.json(await ftp.testConnection(project));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/ftp/upload', async (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  try {
+    const local = safeJoin(project.path, req.body.localRel);
+    if (!fs.existsSync(local) || fs.statSync(local).isDirectory()) {
+      return res.status(400).json({ error: 'Pick a local file to upload' });
+    }
+    await ftp.withConnection(project, async (client, cfg) => {
+      const remoteDir = ftp.safeRemote(cfg, req.body.remoteRel || '.');
+      await client.upload(local, ftp.joinRemote(remoteDir, path.basename(local)));
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/ftp/download', async (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  try {
+    const localDir = safeJoin(project.path, req.body.localRel || '.');
+    fs.mkdirSync(localDir, { recursive: true });
+    const name = path.basename(req.body.name || '');
+    if (!name) return res.status(400).json({ error: 'Pick a remote file' });
+    await ftp.withConnection(project, async (client, cfg) => {
+      const remoteDir = ftp.safeRemote(cfg, req.body.remoteRel || '.');
+      await client.download(ftp.joinRemote(remoteDir, name), path.join(localDir, name));
+    });
+    res.json({ ok: true, saved: path.join(req.body.localRel || '.', name) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/ftp/mkdir', async (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  try {
+    await ftp.withConnection(project, async (client, cfg) => {
+      const dir = ftp.safeRemote(cfg, req.body.remoteRel || '.');
+      await client.mkdir(ftp.joinRemote(dir, String(req.body.name || '').trim()));
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+/**
+ * Move a batch of selected files/folders between the two panes. Folders are
+ * walked recursively; remote directories are created as needed.
+ */
+app.post('/api/ftp/transfer', async (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  const direction = req.body.direction === 'down' ? 'down' : 'up';
+  const items = Array.isArray(req.body.items) ? req.body.items : [];
+  if (!items.length) return res.status(400).json({ error: 'Nothing selected' });
+
+  const localBase = safeJoin(project.path, req.body.localRel || '.');
+  fs.mkdirSync(localBase, { recursive: true });
+
+  try {
+    const result = await ftp.withConnection(project, async (client, cfg) => {
+      const remoteBase = ftp.safeRemote(cfg, req.body.remoteRel || '.');
+      const madeRemote = new Set();
+      const madeLocal = new Set();
+      let sent = 0;
+      let failed = 0;
+      const errors = [];
+
+      for (const item of items) {
+        const name = path.basename(String(item.name || ''));
+        if (!name) continue;
+
+        if (direction === 'up') {
+          const absItem = path.join(localBase, name);
+          let exists = false;
+          try { exists = fs.existsSync(absItem); } catch (_) {}
+          if (!exists) { failed++; errors.push(`${name}: not found locally`); continue; }
+
+          const files = item.dir
+            ? ftp.walkLocalFiles(absItem).map((rel) => `${name}/${rel}`)
+            : [name];
+          for (const rel of files) {
+            try {
+              const remotePath = ftp.joinRemote(remoteBase, rel);
+              const dir = path.posix.dirname(rel);
+              if (dir && dir !== '.' && !madeRemote.has(dir)) {
+                await client.mkdir(ftp.joinRemote(remoteBase, dir));
+                madeRemote.add(dir);
+              }
+              await client.upload(path.join(localBase, rel), remotePath);
+              sent++;
+            } catch (err) {
+              failed++;
+              errors.push(`${rel}: ${err.message}`);
+            }
+          }
+        } else {
+          const remoteItem = ftp.joinRemote(remoteBase, name);
+          const files = item.dir
+            ? (await ftp.walkRemoteFiles(client, remoteItem)).map((rel) => `${name}/${rel}`)
+            : [name];
+          for (const rel of files) {
+            try {
+              const dir = path.dirname(rel);
+              if (dir && dir !== '.' && !madeLocal.has(dir)) {
+                fs.mkdirSync(path.join(localBase, dir), { recursive: true });
+                madeLocal.add(dir);
+              }
+              await client.download(ftp.joinRemote(remoteBase, rel), path.join(localBase, rel));
+              sent++;
+            } catch (err) {
+              failed++;
+              errors.push(`${rel}: ${err.message}`);
+            }
+          }
+        }
+      }
+      return { ok: failed === 0, sent, failed, errors: errors.slice(0, 20) };
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/ftp/delete', async (req, res) => {
+  const project = getProject(req.body.id);
+  if (!project) return res.status(404).json({ error: 'Unknown project' });
+  // Accept either a single {name,isDir} or a list of items.
+  const items = Array.isArray(req.body.items)
+    ? req.body.items
+    : [{ name: req.body.name, dir: req.body.isDir }];
+  try {
+    const result = await ftp.withConnection(project, async (client, cfg) => {
+      const dir = ftp.safeRemote(cfg, req.body.remoteRel || '.');
+      let removed = 0;
+      const errors = [];
+      for (const item of items) {
+        const target = ftp.joinRemote(dir, path.basename(String(item.name || '')));
+        try {
+          if (item.dir) await client.removeDir(target);
+          else await client.removeFile(target);
+          removed++;
+        } catch (err) {
+          errors.push(`${item.name}: ${err.message}`);
+        }
+      }
+      return { ok: !errors.length, removed, errors };
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------- code-server
+
+app.post('/api/codeserver/start', async (req, res) => {
+  res.json(await codeServer.start());
+});
+
+app.get('/api/codeserver', (req, res) => res.json(codeServer.info()));
+
+app.post('/api/codeserver/stop', (req, res) => {
+  codeServer.stop();
+  res.json(codeServer.info());
+});
+
+// ---------------------------------------------------------------- sessions
+
+function sessionKey(projectId, kind) {
+  return `${projectId}:${kind}`;
+}
+
+app.post('/api/session/kill', (req, res) => {
+  ptys.close(sessionKey(req.body.id, req.body.kind));
+  res.json({ ok: true });
+});
+
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, path: '/ws' });
+
+wss.on('connection', (ws, req) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  const projectId = url.searchParams.get('project');
+  const kind = url.searchParams.get('kind') || 'terminal';
+  const project = getProject(projectId);
+
+  if (!project) {
+    ws.send(JSON.stringify({ type: 'error', message: 'Unknown project' }));
+    ws.close();
+    return;
+  }
+  if (!fs.existsSync(project.path)) {
+    ws.send(JSON.stringify({ type: 'error', message: 'Project folder is missing: ' + project.path }));
+    ws.close();
+    return;
+  }
+
+  const key = sessionKey(project.id, kind);
+  let session = null;
+
+  const spawnOpts = (launch) => {
+    const env = shellEnv({ HANGAR_PROJECT: project.name, HANGAR_PROJECT_PATH: project.path });
+
+    if (kind.startsWith('run:')) {
+      // Only commands the project actually declares may run — the task id from
+      // the client is looked up, never executed as-is.
+      const taskId = kind.slice(4);
+      const task = runTasks(project).find((t) => t.id === taskId);
+      if (!task) throw new Error('Unknown task: ' + taskId);
+      return { file: defaultShell(), args: ['-lc', task.command], cwd: project.path, env };
+    }
+
+    if (kind === 'claude') {
+      const { file, args } = buildClaudeCommand(launch || project.claude || {});
+      // Run through a login shell so nvm/asdf-managed `claude` and `npx` resolve.
+      const cmd = [file, ...args.map((a) => `'${String(a).replace(/'/g, "'\\''")}'`)].join(' ');
+      return { file: defaultShell(), args: ['-lc', cmd], cwd: project.path, env };
+    }
+    return { file: defaultShell(), args: ['-l'], cwd: project.path, env };
+  };
+
+  ws.on('message', (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw.toString()); } catch (_) { return; }
+
+    if (msg.type === 'attach') {
+      let opts;
+      try {
+        opts = { ...spawnOpts(msg.launch), cols: msg.cols, rows: msg.rows };
+      } catch (err) {
+        return ws.send(JSON.stringify({ type: 'error', message: err.message }));
+      }
+      const reusing = !msg.restart && ptys.has(key);
+      session = msg.restart ? ptys.restart(key, opts) : ptys.ensure(key, opts);
+      session.attach(ws);
+      if (msg.cols && msg.rows) session.resize(msg.cols, msg.rows);
+      // Reattaching to a live session: force whatever is running to repaint.
+      if (reusing) setTimeout(() => session.nudge(), 120);
+      return;
+    }
+    if (!session) return;
+    if (msg.type === 'input') session.write(msg.data);
+    else if (msg.type === 'resize') session.resize(msg.cols, msg.rows);
+    else if (msg.type === 'kill') ptys.close(key);
+  });
+
+  ws.on('close', () => {
+    if (session) session.detach(ws);
+  });
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`[hangar] listening on http://127.0.0.1:${PORT}`);
+  codeServer.start().then((info) => {
+    console.log(`[hangar] code-server: ${info.state}${info.error ? ' — ' + info.error : ''}`);
+  });
+});
+
+function shutdown() {
+  ptys.killAll();
+  codeServer.stop();
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
