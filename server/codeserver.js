@@ -1,6 +1,6 @@
 'use strict';
 
-const { spawn } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const net = require('net');
 const path = require('path');
@@ -14,8 +14,38 @@ function findBinary() {
   return shell.which('code-server');
 }
 
+/**
+ * code-server has no Windows build — it needs a POSIX system, and installing it
+ * with npm on Windows fails with "Unsupported OS". WSL is the supported route,
+ * and it works well here because WSL2 forwards localhost: a code-server bound
+ * to 127.0.0.1 inside the distro is reachable from Windows on the same port.
+ *
+ * Returns the distro name to launch through, or null. Probed with a hard
+ * timeout because a WSL that cannot start (no memory, VM service down) would
+ * otherwise hang whoever asked.
+ */
+function findInWsl() {
+  if (!shell.isWindows) return null;
+  const wsl = shell.which('wsl');
+  if (!wsl) return null;
+  try {
+    const res = spawnSync(wsl, ['-e', 'bash', '-lc', 'command -v code-server'], {
+      encoding: 'utf8',
+      timeout: 6000,
+      windowsHide: true,
+    });
+    if (res.status !== 0) return null;
+    // WSL speaks UTF-16 on some hosts; strip the NULs before reading it.
+    const found = String(res.stdout || '').replace(/\0/g, '').trim().split(/\r?\n/).find(Boolean);
+    return found ? { wsl, binary: found } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 const INSTALL_HINT = shell.isWindows
-  ? 'code-server is not installed. Run:  npm install -g code-server'
+  ? 'code-server has no Windows build. Install it inside WSL:  wsl -e bash -lc '
+    + '"curl -fsSL https://code-server.dev/install.sh | sh"  — Hangar will then start it for you.'
   : 'code-server is not installed. Run:  brew install code-server';
 
 function portFree(port) {
@@ -115,33 +145,49 @@ class CodeServer {
     }
 
     const bin = findBinary();
-    if (!bin) {
+    const viaWsl = bin ? null : findInWsl();
+    if (!bin && !viaWsl) {
       this.state = 'missing';
       this.error = INSTALL_HINT;
       return this.info();
     }
-    this.binary = bin;
-    this.state = 'starting';
-    this.error = null;
 
-    // Shared across profiles on purpose: extensions and editor settings are a
-    // per-machine concern, and swapping them would need a code-server restart.
-    const userDataDir = require('./paths').codeServerDir();
-    fs.mkdirSync(userDataDir, { recursive: true });
-    seedSettings(userDataDir);
-
-    this.proc = spawn(bin, [
+    const common = [
       '--auth', 'none',
       '--bind-addr', `127.0.0.1:${this.port}`,
       '--disable-telemetry',
       '--disable-update-check',
-      '--user-data-dir', userDataDir,
-    ], {
+    ];
+
+    let file;
+    let args;
+    if (viaWsl) {
+      // Run inside the distro. No --user-data-dir: that path would have to be a
+      // Linux path, and a Windows one silently gives code-server a directory it
+      // cannot use. The distro's own default is the right home for it.
+      this.binary = `${viaWsl.binary} (WSL)`;
+      file = viaWsl.wsl;
+      args = ['-e', viaWsl.binary, ...common];
+    } else {
+      this.binary = bin;
+      // Shared across profiles on purpose: extensions and editor settings are a
+      // per-machine concern, and swapping them would need a code-server restart.
+      const userDataDir = require('./paths').codeServerDir();
+      fs.mkdirSync(userDataDir, { recursive: true });
+      seedSettings(userDataDir);
+      file = bin;
+      args = [...common, '--user-data-dir', userDataDir];
+    }
+
+    this.state = 'starting';
+    this.error = null;
+
+    this.proc = spawn(file, args, {
       env: { ...process.env, DISABLE_TELEMETRY: 'true' },
       stdio: ['ignore', 'pipe', 'pipe'],
-      // The npm global install is a .cmd shim, which Windows can only start
-      // through a shell.
-      shell: bin.toLowerCase().endsWith('.cmd'),
+      // A global npm install is a .cmd shim, which Windows can only start
+      // through a shell. wsl.exe is a real executable and must not be.
+      shell: !viaWsl && file.toLowerCase().endsWith('.cmd'),
       windowsHide: true,
     });
 

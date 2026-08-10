@@ -47,10 +47,24 @@ npm run build:mac   # rebuild Hangar.app into dist/
 npm run build:win   # rebuild Hangar.exe into dist/, plus a zip
 ```
 
-Requires Node.js, plus code-server for the Editor tab — `brew install
-code-server` on macOS, `npm install -g code-server` on Windows. Build each
-platform on that platform: the packaged app ships the backend's `node_modules`,
-and `node-pty` is native.
+Requires Node.js, plus code-server for the Editor tab. Build each platform on
+that platform: the packaged app ships the backend's `node_modules`, and
+`node-pty` is native.
+
+**code-server on Windows.** There is no Windows build — code-server needs a
+POSIX system, and installing it with npm on Windows fails with "Unsupported OS".
+Install it inside WSL instead:
+
+```bash
+wsl -e bash -lc "curl -fsSL https://code-server.dev/install.sh | sh"
+```
+
+Hangar then starts it through WSL on demand. This works because WSL2 forwards
+localhost, so a code-server bound to `127.0.0.1:7789` inside the distro is
+reachable from Windows on the same port — which also means a code-server you
+started yourself is simply adopted. Running under WSL, the editor uses the
+distro's own settings directory rather than `~/.hangar/code-server`, since that
+path only exists on the Windows side.
 
 The app icon is generated from `build/icon.svg`:
 `npm run icon:win` writes `build/icon.ico`, and
@@ -340,6 +354,9 @@ against ([emilkowalski/skills](https://github.com/emilkowalski/skills)) — run
   postinstall` repairs both, and the server re-checks `spawn-helper` at boot.
   Windows uses ConPTY and has no `spawn-helper`, so only the Electron half
   applies there.
+- **The Editor tab needs code-server**, which on Windows means installing it
+  inside WSL (see Running it). The sidebar pill shows `missing` until it is
+  there, and everything else in Hangar works without it.
 - **Workspace trust is disabled** for the bundled code-server, since every folder
   you open is one you already own. It is seeded once into
   `~/.hangar/code-server/User/settings.json`; edit that file freely afterwards.
