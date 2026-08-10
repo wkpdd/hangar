@@ -44,11 +44,18 @@ npm install         # postinstall repairs node-pty + downloads Electron
 npm run server      # backend only, use any browser
 npm start           # Electron shell (spawns the backend for you)
 npm run build:mac   # rebuild Hangar.app into dist/
+npm run build:win   # rebuild Hangar.exe into dist/, plus a zip
 ```
 
-Requires macOS, Node.js, and `brew install code-server` for the Editor tab.
-The app icon is generated from `build/icon.svg` with
-`./node_modules/.bin/electron scripts/make-icon.js`.
+Requires Node.js, plus code-server for the Editor tab — `brew install
+code-server` on macOS, `npm install -g code-server` on Windows. Build each
+platform on that platform: the packaged app ships the backend's `node_modules`,
+and `node-pty` is native.
+
+The app icon is generated from `build/icon.svg`:
+`npm run icon:win` writes `build/icon.ico`, and
+`./node_modules/.bin/electron scripts/make-icon.js` writes `build/icon.icns`
+(the latter needs macOS `iconutil`).
 
 ## The tabs
 
@@ -206,35 +213,133 @@ terminal, blue = Claude).
 
 ## Shortcuts
 
-| Key | Action |
-| --- | --- |
-| `⌘1` … `⌘8` | Editor / Terminal / Claude / Files / Todo / cPanel / FTP / Settings |
-| `⌥` + click / `⌥⌘1`… | Send that tab to the other pane |
-| `⌘\` | Toggle dual view |
-| `⌘⇧\` | Swap the two panes |
-| `⌥←` `⌥→` | Focus pane A / pane B |
-| `⌘B` | Collapse the sidebar to an icon rail |
-| `⌘[` `⌘]` | Previous / next project |
-| `⌘K` | Focus the project filter |
+The modifier is `⌘` on macOS and `Ctrl+Alt` on Windows — never a bare `Ctrl`,
+which the terminal needs (`Ctrl+[` is Escape, `Ctrl+B`/`Ctrl+K` are line
+editing). The "other pane" qualifier is `⌥` on macOS and `Shift` on Windows,
+since Alt is already part of the modifier there.
+
+| macOS | Windows | Action |
+| --- | --- | --- |
+| `⌘1` … `⌘8` | `Ctrl+Alt+1` … | Editor / Terminal / Claude / Files / Todo / cPanel / FTP / Settings |
+| `⌥` + click / `⌥⌘1`… | `Shift` + click / `Ctrl+Alt+Shift+1`… | Send that tab to the other pane |
+| `⌘\` | `Ctrl+Alt+\` | Toggle dual view |
+| `⌘⇧\` | `Ctrl+Alt+Shift+\` | Swap the two panes |
+| `⌥←` `⌥→` | `Ctrl+Alt+Shift+←` `→` | Focus pane A / pane B |
+| `⌘B` | `Ctrl+Alt+B` | Collapse the sidebar to an icon rail |
+| `⌘[` `⌘]` | `Ctrl+Alt+[` `]` | Previous / next project |
+| `⌘K` | `Ctrl+Alt+K` | Command palette |
+| `⌘F` | `Ctrl+Alt+F` | Focus the project filter |
 
 ## Projects
 
-The `+` button scans `~/Documents/dev` for folders you have not added yet, or
-takes a path directly. Right-click a project to jump straight to its Settings.
+The `+` button opens **Add a project**, which has two tabs:
+
+- **Folder** — browse for one with the OS folder chooser, type a path, or tick
+  any of the folders found in your dev root that are not projects yet.
+- **Clone from GitHub** — pick from your own repositories, or paste
+  `https://github.com/owner/repo`, an SSH URL, or just `owner/repo`. It shows
+  where the clone will land, runs `git clone` with a live progress bar, and
+  registers the result as a project the moment it lands. A clone you stop, or
+  one that fails, takes its half-written folder with it.
+
+### Connecting a GitHub account
+
+Private repositories need an account. Connect one from **Settings → GitHub
+account** or from the Clone tab, by pasting a
+[personal access token](https://github.com/settings/tokens/new?scopes=repo&description=Hangar)
+with the `repo` scope.
+
+The token is validated against the GitHub API before it is kept, and then stored
+in your OS credential store — the Keychain on macOS, DPAPI on Windows — never in
+`projects.json` and never in a log. Cloning hands it to git through a credential
+helper that reads it from the environment, so it stays out of the process
+arguments and out of the cloned repo's `.git/config`. Disconnecting forgets it
+locally; revoke it on GitHub to kill it for good.
+
+If you already use the [GitHub CLI](https://cli.github.com), Hangar uses that
+instead when nothing is linked, and never sees the token at all.
+
+Both are also on the command palette, and neither needs a project selected
+first. Right-click a project to jump straight to its Settings.
 
 Config lives in `~/.hangar/projects.json`. Removing a project never touches the
-folder on disk. FTP passwords are **not** in that file — they go to the macOS
-Keychain under the service `hangar.ftp.<project-id>`.
+folder on disk. FTP passwords are **not** in that file — on macOS they go to the
+Keychain under the service `hangar.ftp.<project-id>`, and on Windows they are
+encrypted with DPAPI (readable only by your Windows account) into
+`~/.hangar/secrets/`.
+
+## Team secrets
+
+A vault for the credentials a team shares, kept apart from the per-project FTP
+passwords on purpose: these are meant to leave the machine, and mixing them
+would widen what a single share exposes. Open it from **team** in the sidebar
+footer, or the command palette.
+
+Secrets are encrypted on disk under a key in your OS credential store. Sharing
+seals a separate envelope per secret per recipient — ephemeral X25519 → HKDF-SHA256
+→ AES-256-GCM, signed with Ed25519, all from Node's own `crypto`. The bundle that
+comes out is already encrypted for those teammates alone, so it is safe to send
+over chat or email.
+
+**Trust comes from fingerprints, not from the network.** Adding a teammate
+records their public keys; it does not trust them. You verify by having them read
+their fingerprint to you over some other channel and typing it in. Until then
+they cannot be picked as a recipient, and nothing they send will be opened. A
+teammate reappearing with different keys is flagged rather than merged — that is
+what an impersonation attempt looks like.
+
+**Local network sharing** is off until you turn it on. It announces this machine
+to the same subnet and accepts bundles directly, which saves the copy-and-paste.
+Discovery grants nothing: a machine on the list is a candidate until you have
+added and verified it like any other.
+
+What this does not protect against, plainly: a compromised machine. Anything a
+teammate can decrypt is gone if their computer is owned. No transport
+cryptography fixes that.
+
+    npm test    # the crypto and vault tests, including the adversarial ones
+
+## Motion
+
+Three easing tokens in `style.css` cover everything: `--ease-out` for anything
+entering or leaving, `--ease-in-out` for something already on screen moving
+somewhere else, and `linear` for constant motion like the clone progress bar.
+There is no ease-in anywhere — it starts slow, at exactly the moment you are
+looking. UI animations stay under 300ms.
+
+Only `transform` and `opacity` are animated, which keeps motion on the
+compositor. Two consequences worth knowing if you change this code:
+
+- The sidebar collapse **snaps**. Animating the grid track re-lays-out the second
+  column too, so the editor iframe and the xterm canvas get resized on every
+  frame — and xterm turns that into a burst of PTY resize messages.
+- Progress bars scale rather than grow. `transform: scaleX()` on a full-width
+  bar avoids laying out the rounded, clipped track on every tick.
+
+Entrances are capped to the first nine rows of a list and never replay on a
+re-render — filtering a 200-repository list rebuilds it on every keystroke, and
+replaying the entrance there reads as a strobe. Reduced motion drops movement
+but keeps the fades, because those are what explain that something changed.
+
+The `.claude/skills/` directory holds the animation skills this was built
+against ([emilkowalski/skills](https://github.com/emilkowalski/skills)) — run
+`review-animations` on a diff, or `improve-animations` over the whole file.
 
 ## Notes
 
 - **Node.js is required** on the machine; the backend runs under your own Node
-  (v26 here) rather than Electron's, so `node-pty`, `claude` and `npx` behave
-  exactly as they do in Terminal.app.
+  rather than Electron's, so `node-pty`, `claude` and `npx` behave exactly as
+  they do in your own terminal.
+- **Terminals** run `zsh -l` on macOS and PowerShell on Windows (pwsh 7 when
+  it is installed, otherwise Windows PowerShell). Run tasks and command deploys
+  go through the same shell, profile included, so PATH matches what you see when
+  you open a terminal yourself.
 - **npm's allow-scripts policy** blocks `node-pty`'s postinstall (leaving
   `spawn-helper` non-executable, which makes every terminal fail with
   `posix_spawnp failed`) and blocks Electron's binary download. `npm run
   postinstall` repairs both, and the server re-checks `spawn-helper` at boot.
+  Windows uses ConPTY and has no `spawn-helper`, so only the Electron half
+  applies there.
 - **Workspace trust is disabled** for the bundled code-server, since every folder
   you open is one you already own. It is seeded once into
   `~/.hangar/code-server/User/settings.json`; edit that file freely afterwards.

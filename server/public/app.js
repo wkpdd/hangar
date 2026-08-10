@@ -4,6 +4,56 @@ window.__hangarErrors = [];
 window.addEventListener('error', (e) => window.__hangarErrors.push(String(e.message)));
 window.addEventListener('unhandledrejection', (e) => window.__hangarErrors.push('promise: ' + String(e.reason)));
 
+/* --------------------------------------------------------------- platform */
+
+const IS_MAC = /mac/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform);
+
+/**
+ * The app's own shortcut modifier. On macOS that is ⌘, which leaves every Ctrl
+ * combo to the terminal. Windows has no free single modifier — Ctrl belongs to
+ * the terminal and plain Alt opens the menu bar — so the app takes Ctrl+Alt,
+ * which keeps the whole keymap identical on both platforms.
+ */
+const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+Alt+';
+const SHIFT_LABEL = IS_MAC ? '⇧' : 'Shift+';
+const FILE_MANAGER = IS_MAC ? 'Finder' : 'File Explorer';
+
+/** Rewrites a shortcut written in macOS notation for the current platform. */
+function keyHint(mac) {
+  if (IS_MAC) return mac;
+  return mac.replace(/⌘/g, MOD_LABEL).replace(/⇧/g, SHIFT_LABEL);
+}
+
+/**
+ * The "…but in the other pane" qualifier. Alt is already part of the modifier
+ * on Windows, so that platform uses Shift for it instead.
+ */
+function otherPane(e) {
+  return IS_MAC ? e.altKey : e.shiftKey;
+}
+
+/**
+ * Marks a field whose value arrived from somewhere other than the keyboard.
+ * The ring is drawn on the wrapper because an <input> cannot host a pseudo
+ * element, and fading a wrapper beats repainting the input's own border.
+ */
+function flashField(input) {
+  const host = input.parentElement;
+  if (!host) return;
+  host.classList.remove('flash-ring');
+  void host.offsetWidth; // restart it even if one is already playing
+  host.classList.add('flash-ring');
+  setTimeout(() => host.classList.remove('flash-ring'), 600);
+}
+
+/** True when the event carries the app modifier and nothing that outranks it. */
+function hasMod(e) {
+  if (IS_MAC) return e.metaKey && !e.ctrlKey;
+  // AltGr reports as Ctrl+Alt on Windows; on layouts that have it, that is the
+  // user typing a character, not reaching for a shortcut.
+  return e.ctrlKey && e.altKey && !e.metaKey && !e.getModifierState('AltGraph');
+}
+
 /* --------------------------------------------------------------- helpers */
 
 const $ = (sel) => document.querySelector(sel);
@@ -235,6 +285,7 @@ const state = {
 /* --------------------------------------------------------------- boot */
 
 async function boot() {
+  relabelChrome();
   applyTheme(currentThemeId());
   renderTabBar();
   await refreshState();
@@ -248,6 +299,19 @@ async function boot() {
   else renderEmpty();
 
   setInterval(pollBackground, 4000);
+}
+
+/**
+ * index.html is written in macOS notation because that is where Hangar started.
+ * Rewrite the handful of fixed labels for whatever platform is actually running.
+ */
+function relabelChrome() {
+  if (IS_MAC) return;
+  for (const node of document.querySelectorAll('[title]')) node.title = keyHint(node.title);
+  const palette = $('#btn-palette');
+  if (palette) palette.textContent = keyHint('⌘K');
+  const reveal = $('#btn-finder');
+  if (reveal) reveal.title = `Reveal in ${FILE_MANAGER}`;
 }
 
 async function refreshState() {
@@ -402,7 +466,9 @@ function renderSidebar() {
   }
 
   for (const p of shown) {
-    const row = el('div', 'project-item' + (p.id === state.activeId ? ' active' : ''));
+    const row = el('div', 'project-item'
+      + (p.id === state.activeId ? ' active' : '')
+      + (p.id === state.justAdded ? ' just-added' : ''));
     row.appendChild(el('span', 'p-initial', p.name.slice(0, 2).toUpperCase()));
     row.appendChild(el('span', 'p-name', p.name));
 
@@ -1453,7 +1519,7 @@ function renderProfilesSection(body) {
   const section = el('section');
   section.id = 'settings-profiles';
   section.appendChild(el('h2', null, 'Profiles'));
-  section.appendChild(el('p', 'hint', 'Each profile keeps its own projects, dev-root folder, todos and clips. Handy for separating clients — or for sharing this Mac with someone else.'));
+  section.appendChild(el('p', 'hint', 'Each profile keeps its own projects, dev-root folder, todos and clips. Handy for separating clients — or for sharing this computer with someone else.'));
 
   for (const profile of state.profiles.profiles || []) {
     const row = el('div', 'profile-row' + (profile.id === state.profiles.active ? ' active' : ''));
@@ -2380,6 +2446,17 @@ function renderSettings() {
   runSec.appendChild(runActions);
   body.appendChild(runSec);
 
+  /* --- github --- */
+  const gh = el('section');
+  gh.appendChild(el('h2', null, 'GitHub account'));
+  gh.appendChild(el('p', 'hint',
+    'Used to clone your private repositories. Hangar keeps the token in your OS credential store, '
+    + 'and falls back to the GitHub CLI when nothing is linked.'));
+  const ghPanel = githubAccountPanel();
+  gh.appendChild(ghPanel.root);
+  ghPanel.refresh();
+  body.appendChild(gh);
+
   /* --- profiles --- */
   renderProfilesSection(body);
 
@@ -2482,68 +2559,1187 @@ function openModal(title, buildBody, buttons) {
   const body = $('#modal-body');
   body.innerHTML = '';
   buildBody(body);
+  setModalButtons(buttons);
+  // Cancels a dismissal still in flight, so reopening within the exit window
+  // does not get hidden by the previous close.
+  clearTimeout(modalCloseTimer);
+  $('#modal-backdrop').classList.remove('hidden', 'closing');
+}
+
+let modalCloseTimer = null;
+
+/**
+ * Tabs inside a modal, with an underline that slides between them and panes
+ * that enter from whichever side you came from.
+ *
+ * `defs` are { id, label, build } — build() returns the pane. Returns a select()
+ * to drive it, which must be called once the modal is actually on screen: the
+ * indicator is positioned by measuring the tab button, and a hidden button has
+ * no width.
+ */
+function buildModalTabs(body, defs, onSelect) {
+  const tabs = el('div', 'modal-tabs');
+  const indicator = el('div', 'modal-tab-ink');
+  const panes = el('div', 'modal-panes');
+  const buttons = {};
+  const built = {};
+  let active = null;
+
+  function select(id, initial) {
+    if (!initial && id === active) return;
+    const previous = active;
+    active = id;
+    for (const d of defs) {
+      buttons[d.id].classList.toggle('on', d.id === id);
+      const pane = built[d.id];
+      pane.classList.toggle('hidden', d.id !== id);
+      if (d.id === id && !initial) {
+        const forward = defs.findIndex((x) => x.id === previous) < defs.findIndex((x) => x.id === id);
+        pane.classList.remove('from-left', 'from-right');
+        void pane.offsetWidth; // restart the animation even on a repeat move
+        pane.classList.add(forward ? 'from-right' : 'from-left');
+      }
+    }
+    // Positioned and sized purely by transform. Animating `width` would make
+    // the browser lay the tab strip out again on every frame of the slide;
+    // translate + scaleX is composited and never touches layout.
+    const btn = buttons[id];
+    indicator.style.transform = `translateX(${btn.offsetLeft}px) scaleX(${btn.offsetWidth})`;
+    if (onSelect) onSelect(id, built[id]);
+  }
+
+  for (const d of defs) {
+    const btn = el('button', 'modal-tab', d.label);
+    btn.onclick = () => select(d.id);
+    buttons[d.id] = btn;
+    tabs.appendChild(btn);
+
+    const pane = d.build();
+    pane.classList.add('modal-pane');
+    built[d.id] = pane;
+    panes.appendChild(pane);
+  }
+  tabs.appendChild(indicator);
+  body.append(tabs, panes);
+
+  return { select, pane: (id) => built[id] };
+}
+
+/** Swaps the footer, so a dialog whose tabs need different actions can retitle them. */
+function setModalButtons(buttons) {
   const foot = $('#modal-foot');
   foot.innerHTML = '';
   for (const b of buttons) {
+    if (!b) continue;
     const btn = el('button', b.cls || 'ghost-btn', b.label);
+    if (b.id) btn.id = b.id;
+    if (b.disabled) btn.disabled = true;
     btn.onclick = () => b.onClick(closeModal);
     foot.appendChild(btn);
   }
-  $('#modal-backdrop').classList.remove('hidden');
 }
 
+/**
+ * Dismissal is animated, but faster than arrival: opening is the user deciding,
+ * closing is the system getting out of the way. Hiding outright would make a
+ * dialog that took 220ms to arrive vanish in a single frame.
+ */
 function closeModal() {
-  $('#modal-backdrop').classList.add('hidden');
+  const backdrop = $('#modal-backdrop');
+  if (backdrop.classList.contains('hidden')) return;
+  clearTimeout(modalCloseTimer);
+  backdrop.classList.add('closing');
+  modalCloseTimer = setTimeout(() => {
+    backdrop.classList.add('hidden');
+    backdrop.classList.remove('closing');
+  }, 140);
 }
 
-async function openAddDialog() {
+/**
+ * Two ways in: a folder that already exists, or one that does not exist yet and
+ * has to be cloned first. They share a dialog because they answer the same
+ * question — "which folder is this project?" — and differ only in whether git
+ * runs on the way.
+ */
+async function openAddDialog(startTab) {
   let candidates = [];
   try { candidates = (await api('/api/scan')).candidates; } catch (_) {}
   const checked = new Set();
+  const canBrowse = !!(window.hangar && window.hangar.pickFolder);
 
-  openModal('Add projects', (body) => {
-    const manual = el('div', 'field');
-    manual.appendChild(el('label', null, 'Add a folder by path'));
-    const input = document.createElement('input');
-    input.placeholder = '/Users/you/Documents/dev/my-project';
-    manual.appendChild(input);
-    body.appendChild(manual);
-    body._manualInput = input;
+  let pathInput = null;
+  let urlInput = null;
+  let nameInput = null;
+  let destLine = null;
+  let progress = null;
+  let ghPanel = null;
+  let repoBox = null;
+  let ghAccount = { signedIn: false };
+  let ghRepos = { repos: [] };
+  let activeTab = startTab === 'clone' ? 'clone' : 'folder';
+  let cloneJob = null;
+  let pollTimer = null;
+  let selectTab = null;
+
+  /* ---------------------------------------------------------- folder pane */
+
+  function buildFolderPane() {
+    const pane = el('div', 'pane-body');
+
+    const field = el('div', 'field');
+    field.appendChild(el('label', null, 'Project folder'));
+    const row = el('div', 'input-row');
+    pathInput = document.createElement('input');
+    pathInput.placeholder = canBrowse ? 'Choose or type a folder path' : tildePath(state.devRoot || '') + '/my-project';
+    row.appendChild(pathInput);
+    if (canBrowse) {
+      const browse = el('button', 'ghost-btn browse-btn', 'Browse…');
+      browse.onclick = async () => {
+        browse.classList.add('busy');
+        try {
+          const picked = await window.hangar.pickFolder({
+            title: 'Choose a project folder',
+            defaultPath: state.devRoot || undefined,
+            buttonLabel: 'Add project',
+          });
+          if (picked) {
+            pathInput.value = picked;
+            flashField(pathInput);
+          }
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          browse.classList.remove('busy');
+        }
+      };
+      row.appendChild(browse);
+    }
+    field.appendChild(row);
+    pane.appendChild(field);
 
     if (candidates.length) {
-      body.appendChild(el('label', null, `Or pick from ${candidates.length} folders in your dev root:`));
-      for (const c of candidates) {
-        const row = el('label', 'scan-row');
+      pane.appendChild(el('label', null, `Or pick from ${candidates.length} folders in your dev root:`));
+      const list = el('div', 'scan-list');
+      candidates.forEach((c, i) => {
+        const row2 = el('label', 'scan-row');
+        // A short stagger so a long list arrives as a wave instead of a wall.
+        row2.style.animationDelay = `${Math.min(i, 8) * 40}ms`;
         const cb = document.createElement('input');
         cb.type = 'checkbox';
-        cb.onchange = () => cb.checked ? checked.add(c.path) : checked.delete(c.path);
-        row.appendChild(cb);
+        cb.onchange = () => {
+          if (cb.checked) checked.add(c.path); else checked.delete(c.path);
+          row2.classList.toggle('picked', cb.checked);
+        };
+        row2.appendChild(cb);
         const wrap = el('div', 'sname');
         wrap.appendChild(el('div', null, c.name));
-        wrap.appendChild(el('div', 'spath', c.path));
-        row.appendChild(wrap);
-        body.appendChild(row);
+        wrap.appendChild(el('div', 'spath', tildePath(c.path)));
+        row2.appendChild(wrap);
+        list.appendChild(row2);
+      });
+      pane.appendChild(list);
+    }
+    return pane;
+  }
+
+  /* ---------------------------------------------------------- clone pane */
+
+  function buildClonePane() {
+    const pane = el('div', 'pane-body');
+
+    ghPanel = githubAccountPanel((acct) => {
+      ghAccount = acct;
+      if (acct.signedIn) loadRepos();
+      else repoBox.classList.add('hidden');
+    });
+    pane.appendChild(ghPanel.root);
+
+    repoBox = el('div', 'gh-repos hidden');
+    pane.appendChild(repoBox);
+
+    const field = el('div', 'field');
+    field.appendChild(el('label', null, 'Repository'));
+    urlInput = document.createElement('input');
+    urlInput.placeholder = 'https://github.com/owner/repo — or just owner/repo';
+    urlInput.spellcheck = false;
+    field.appendChild(urlInput);
+    pane.appendChild(field);
+
+    const nameField = el('div', 'field');
+    nameField.appendChild(el('label', null, 'Folder name (optional)'));
+    nameInput = document.createElement('input');
+    nameInput.placeholder = 'taken from the repository';
+    nameField.appendChild(nameInput);
+    pane.appendChild(nameField);
+
+    destLine = el('div', 'dest-line', 'Clones into your dev root.');
+    pane.appendChild(destLine);
+
+    progress = buildProgress();
+    pane.appendChild(progress.root);
+
+    let debounce = null;
+    const refreshPreview = () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(updateDestination, 280);
+    };
+    urlInput.oninput = refreshPreview;
+    nameInput.oninput = refreshPreview;
+    urlInput.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); startClone(); }
+    };
+
+    ghPanel.refresh();
+    return pane;
+  }
+
+  /* ---------------------------------------------------------- repo picker */
+
+  async function loadRepos(fresh) {
+    repoBox.classList.remove('hidden');
+    repoBox.innerHTML = '';
+    repoBox.appendChild(el('div', 'gh-loading', 'Loading your repositories…'));
+    try {
+      ghRepos = await api(`/api/github/repos${fresh ? '?fresh=1' : ''}`);
+    } catch (err) {
+      ghRepos = { repos: [], error: err.message };
+    }
+    renderRepos();
+  }
+
+  function renderRepos() {
+    repoBox.innerHTML = '';
+    if (ghRepos.error) {
+      repoBox.appendChild(el('div', 'gh-warn', ghRepos.error));
+      return;
+    }
+    if (!ghRepos.repos.length) {
+      repoBox.appendChild(el('div', 'gh-loading', 'No repositories found for this account.'));
+      return;
+    }
+
+    const head = el('div', 'gh-repos-head');
+    const filter = document.createElement('input');
+    filter.placeholder = `Search ${ghRepos.repos.length} repositories…`;
+    filter.className = 'gh-filter';
+    head.appendChild(filter);
+    const refresh = el('button', 'ghost-btn small', 'Refresh');
+    refresh.onclick = () => loadRepos(true);
+    head.appendChild(refresh);
+    repoBox.appendChild(head);
+
+    const list = el('div', 'gh-list');
+    repoBox.appendChild(list);
+
+    if (ghRepos.truncated) {
+      repoBox.appendChild(el('div', 'gh-source',
+        'Showing your most recently updated repositories — paste a URL for anything older.'));
+    }
+
+    // Only the first render animates. Filtering rebuilds the list on every
+    // keystroke, and replaying the entrance there turns typing into a strobe.
+    let firstDraw = true;
+    const draw = (needle) => {
+      list.innerHTML = '';
+      const shown = ghRepos.repos
+        .filter((r) => !needle || r.slug.toLowerCase().includes(needle))
+        .slice(0, 60);
+      if (!shown.length) {
+        list.appendChild(el('div', 'gh-loading', 'No match'));
+        firstDraw = false;
+        return;
+      }
+      shown.forEach((r, i) => {
+        const row = el('button', 'gh-repo' + (firstDraw ? ' enter' : ''));
+        if (firstDraw) row.style.animationDelay = `${Math.min(i, 8) * 40}ms`;
+        const main = el('div', 'gh-repo-main');
+        main.appendChild(el('span', 'gh-repo-name', r.slug));
+        if (r.private) main.appendChild(el('span', 'gh-tag', 'private'));
+        if (r.fork) main.appendChild(el('span', 'gh-tag muted', 'fork'));
+        row.appendChild(main);
+        if (r.description) row.appendChild(el('div', 'gh-repo-desc', r.description));
+        row.onclick = () => {
+          urlInput.value = r.slug;
+          nameInput.value = '';
+          flashField(urlInput);
+          for (const other of list.querySelectorAll('.gh-repo.picked')) other.classList.remove('picked');
+          row.classList.add('picked');
+          updateDestination();
+        };
+        list.appendChild(row);
+      });
+      firstDraw = false;
+    };
+
+    draw('');
+    let debounce = null;
+    filter.oninput = () => {
+      clearTimeout(debounce);
+      debounce = setTimeout(() => draw(filter.value.trim().toLowerCase()), 120);
+    };
+  }
+
+  async function updateDestination() {
+    const url = urlInput.value.trim();
+    if (!url) {
+      destLine.className = 'dest-line';
+      destLine.textContent = 'Clones into your dev root.';
+      return;
+    }
+    try {
+      const q = `url=${encodeURIComponent(url)}&name=${encodeURIComponent(nameInput.value.trim())}`;
+      const preview = await api(`/api/git/clone/preview?${q}`);
+      destLine.className = 'dest-line ok';
+      destLine.textContent = `→ ${tildePath(preview.dir)}`;
+    } catch (err) {
+      destLine.className = 'dest-line bad';
+      destLine.textContent = err.message;
+    }
+  }
+
+  /* ---------------------------------------------------------- progress */
+
+  function buildProgress() {
+    const root = el('div', 'clone-progress hidden');
+    const head = el('div', 'clone-head');
+    const phase = el('span', 'clone-phase', 'Starting…');
+    const pct = el('span', 'clone-pct', '0%');
+    head.append(phase, pct);
+    const track = el('div', 'clone-track');
+    const fill = el('div', 'clone-fill');
+    track.appendChild(fill);
+    const check = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    check.setAttribute('viewBox', '0 0 32 32');
+    check.setAttribute('class', 'clone-check hidden');
+    const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+    circle.setAttribute('cx', '16'); circle.setAttribute('cy', '16'); circle.setAttribute('r', '14');
+    const tick = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    tick.setAttribute('d', 'M9 16.5 L14 21.5 L23 11.5');
+    check.append(circle, tick);
+    root.append(head, track, check);
+    return { root, phase, pct, fill, check };
+  }
+
+  function showProgress(job) {
+    progress.root.classList.remove('hidden');
+    progress.phase.textContent = job.phase || 'Working…';
+    progress.pct.textContent = `${job.percent || 0}%`;
+    // scaleX rather than width: the bar advances on the compositor instead of
+    // relaying out the track on every progress tick.
+    progress.fill.style.transform = `scaleX(${Math.max(0.02, (job.percent || 0) / 100)})`;
+  }
+
+  /* ---------------------------------------------------------- actions */
+
+  function stopPolling() {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+
+  async function startClone() {
+    if (cloneJob) return;
+    const url = urlInput.value.trim();
+    if (!url) { toast('Paste a repository URL first', true); return; }
+
+    urlInput.disabled = true;
+    nameInput.disabled = true;
+    renderButtons();
+
+    try {
+      cloneJob = await api('/api/git/clone', {
+        method: 'POST',
+        // A connected account is simply used — there is no reason to clone as
+        // a stranger when Hangar knows who you are.
+        body: { url, name: nameInput.value.trim(), useAccount: !!ghAccount.signedIn },
+      });
+    } catch (err) {
+      cloneJob = null;
+      urlInput.disabled = false;
+      nameInput.disabled = false;
+      destLine.className = 'dest-line bad';
+      destLine.textContent = err.message;
+      renderButtons();
+      return;
+    }
+
+    showProgress(cloneJob);
+    renderButtons();
+    pollTimer = setInterval(pollClone, 300);
+  }
+
+  async function pollClone() {
+    let job;
+    try {
+      job = await api(`/api/git/clone/job?jobId=${encodeURIComponent(cloneJob.id)}`);
+    } catch (_) {
+      return; // a dropped poll is not a failure; the next one will tell us
+    }
+    cloneJob = job;
+    showProgress(job);
+    if (job.status === 'running') return;
+
+    stopPolling();
+    if (job.status === 'done') {
+      progress.phase.textContent = `Cloned into ${job.name}`;
+      // Stops the sheen: an infinite animation behind a finished dialog is a
+      // compositor loop with nobody watching it.
+      progress.root.classList.add('done');
+      progress.check.classList.remove('hidden');
+      await refreshState();
+      if (job.project) {
+        flashProject(job.project.id);
+        selectProject(job.project.id);
+      }
+      // Let the checkmark finish drawing (~440ms) before the dialog leaves.
+      setTimeout(closeModal, 750);
+      return;
+    }
+
+    progress.root.classList.add('failed');
+    progress.phase.textContent = job.status === 'cancelled' ? 'Cancelled' : 'Failed';
+    destLine.className = 'dest-line bad';
+    destLine.textContent = job.error || 'Clone failed';
+    cloneJob = null;
+    urlInput.disabled = false;
+    nameInput.disabled = false;
+    renderButtons();
+  }
+
+  async function addFolders(close) {
+    const typed = pathInput.value.trim();
+    const paths = [...checked];
+    if (typed) paths.push(typed);
+    if (!paths.length) { toast('Pick a folder first', true); return; }
+
+    let added = null;
+    for (const p of paths) {
+      try {
+        const res = await api('/api/projects/add', { method: 'POST', body: { path: p } });
+        added = added || res.project;
+      } catch (err) {
+        toast(err.message, true);
       }
     }
-  }, [
-    { label: 'Cancel', onClick: (close) => close() },
-    {
-      label: 'Add',
-      cls: 'primary-btn',
-      onClick: async (close) => {
-        const manualPath = $('#modal-body')._manualInput.value.trim();
-        const paths = [...checked];
-        if (manualPath) paths.push(manualPath);
-        for (const p of paths) {
-          try { await api('/api/projects/add', { method: 'POST', body: { path: p } }); }
-          catch (err) { toast(err.message, true); }
-        }
-        await refreshState();
-        if (!state.activeId && state.projects.length) selectProject(state.projects[0].id);
-        close();
+    await refreshState();
+    if (added) {
+      flashProject(added.id);
+      selectProject(added.id);
+    } else if (!state.activeId && state.projects.length) {
+      selectProject(state.projects[0].id);
+    }
+    close();
+  }
+
+  /* ---------------------------------------------------------- chrome */
+
+  function renderButtons() {
+    if (activeTab === 'folder') {
+      return setModalButtons([
+        { label: 'Cancel', onClick: (close) => close() },
+        { label: 'Add', cls: 'primary-btn', onClick: addFolders },
+      ]);
+    }
+    const cloning = !!cloneJob && cloneJob.status === 'running';
+    setModalButtons([
+      {
+        label: cloning ? 'Stop' : 'Cancel',
+        onClick: (close) => {
+          if (!cloning) return close();
+          api('/api/git/clone/cancel', { method: 'POST', body: { jobId: cloneJob.id } }).catch(() => {});
+        },
       },
-    },
-  ]);
+      {
+        label: cloning ? 'Cloning…' : 'Clone',
+        cls: 'primary-btn',
+        disabled: cloning,
+        onClick: () => startClone(),
+      },
+    ]);
+  }
+
+  openModal('Add a project', (body) => {
+    const tabs = buildModalTabs(body, [
+      { id: 'folder', label: 'Folder', build: buildFolderPane },
+      { id: 'clone', label: 'Clone from GitHub', build: buildClonePane },
+    ], (id) => {
+      activeTab = id;
+      renderButtons();
+      const focus = id === 'clone' ? urlInput : pathInput;
+      if (focus) setTimeout(() => focus.focus(), 60);
+    });
+    selectTab = tabs.select;
+  }, []);
+
+  // Only now is the modal on screen, so the tab button has a width to measure.
+  selectTab(activeTab, true);
+
+  // The dialog can be dismissed by Escape or the backdrop, neither of which
+  // routes through this function — so watch for it going away and stop polling.
+  const guard = setInterval(() => {
+    if (!$('#modal-backdrop').classList.contains('hidden')) return;
+    stopPolling();
+    clearInterval(guard);
+  }, 500);
+}
+
+/**
+ * The GitHub account row: who Hangar clones as, and the controls to change it.
+ *
+ * Self-contained so it can sit both in the Add-project dialog (where you need
+ * it in the moment) and in Settings (where you look for it later). `onChange`
+ * fires whenever the account changes, so the repository picker can follow.
+ */
+function githubAccountPanel(onChange) {
+  const root = el('div', 'gh-account loading');
+  root.textContent = 'Checking your GitHub account…';
+  let account = { signedIn: false };
+
+  function announce() {
+    if (onChange) onChange(account);
+  }
+
+  async function refresh(fresh) {
+    root.className = 'gh-account loading';
+    root.textContent = 'Checking your GitHub account…';
+    try {
+      account = await api(`/api/github/account${fresh ? '?fresh=1' : ''}`);
+    } catch (err) {
+      account = { signedIn: false, hint: err.message };
+    }
+    render();
+    announce();
+  }
+
+  function render() {
+    root.className = 'gh-account';
+    root.innerHTML = '';
+
+    if (!account.signedIn) {
+      const connect = el('button', 'primary-btn small', 'Connect');
+      connect.onclick = showConnectForm;
+      root.append(
+        el('span', 'gh-dot'),
+        describe('No GitHub account', account.hint || 'Connect one to clone private repositories.'),
+        el('span', 'spacer'),
+        connect,
+      );
+      return;
+    }
+
+    const actions = el('div', 'gh-actions');
+    if (account.source === 'linked') {
+      const out = el('button', 'ghost-btn small', 'Disconnect');
+      out.onclick = async () => {
+        out.disabled = true;
+        try {
+          const res = await api('/api/github/disconnect', { method: 'POST' });
+          account = res.account;
+          toast('GitHub account disconnected');
+          render();
+          announce();
+        } catch (err) {
+          toast(err.message, true);
+          out.disabled = false;
+        }
+      };
+      actions.appendChild(out);
+    } else {
+      // Signed in through the gh CLI. Linking a token makes it Hangar's own,
+      // which is what keeps working if gh is uninstalled or logged out.
+      const link = el('button', 'ghost-btn small', 'Link a token');
+      link.onclick = showConnectForm;
+      actions.appendChild(link);
+    }
+
+    root.append(
+      el('span', 'gh-dot on'),
+      describe(account.login, account.source === 'linked' ? 'linked to Hangar' : 'from the GitHub CLI'),
+      el('span', 'spacer'),
+      actions,
+    );
+
+    if (account.canClonePrivate === false) {
+      root.appendChild(el('div', 'gh-warn',
+        'This token cannot see private repositories — it is missing the "repo" scope.'));
+    }
+  }
+
+  function describe(title, sub) {
+    const who = el('div', 'gh-who');
+    who.appendChild(el('strong', null, title));
+    who.appendChild(el('span', 'gh-source', sub));
+    return who;
+  }
+
+  /** The token form replaces the row in place, so nothing below it jumps. */
+  function showConnectForm() {
+    root.className = 'gh-account connecting';
+    root.innerHTML = '';
+
+    const row = el('div', 'input-row');
+    const token = document.createElement('input');
+    token.type = 'password';
+    token.placeholder = 'ghp_… or github_pat_…';
+    token.spellcheck = false;
+    token.autocomplete = 'off';
+    const save = el('button', 'primary-btn small', 'Connect');
+    const cancel = el('button', 'ghost-btn small', 'Cancel');
+    row.append(token, save, cancel);
+
+    const status = el('div', 'gh-warn hidden');
+
+    const submit = async () => {
+      const value = token.value.trim();
+      if (!value) return token.focus();
+      save.disabled = cancel.disabled = true;
+      save.textContent = 'Checking…';
+      status.classList.add('hidden');
+      try {
+        const res = await api('/api/github/connect', { method: 'POST', body: { token: value } });
+        token.value = '';
+        account = res.account;
+        toast(res.warning || `Connected to GitHub as ${res.login}`, !!res.warning);
+        render();
+        announce();
+      } catch (err) {
+        status.textContent = err.message;
+        status.classList.remove('hidden');
+        save.disabled = cancel.disabled = false;
+        save.textContent = 'Connect';
+        token.focus();
+      }
+    };
+    save.onclick = submit;
+    token.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } };
+    cancel.onclick = render;
+
+    const open = el('button', 'linkish', 'Create a token on GitHub →');
+    open.onclick = () => api('/api/open-external', {
+      method: 'POST',
+      body: { url: account.tokenPage || 'https://github.com/settings/tokens' },
+    }).catch((err) => toast(err.message, true));
+
+    root.append(
+      el('div', 'gh-connect-head', 'Paste a GitHub personal access token'),
+      el('div', 'gh-source', 'It is kept in your OS credential store, never in Hangar’s config. '
+        + 'The "repo" scope is what lets it see private repositories.'),
+      row, open, status,
+    );
+    setTimeout(() => token.focus(), 60);
+  }
+
+  return { root, refresh, get account() { return account; } };
+}
+
+/* =============================================================== team vault */
+
+/**
+ * Secrets meant to leave this machine, and the teammates allowed to receive
+ * them.
+ *
+ * The dialog is deliberately blunt about trust: an unverified teammate is shown
+ * as unverified everywhere, and cannot be picked as a recipient at all. That is
+ * the one rule the whole design rests on, so it is never a subtle grey label.
+ */
+async function openTeamDialog(startTab) {
+  let data = { me: {}, peers: [], secrets: [] };
+  try {
+    data = await api('/api/team');
+  } catch (err) {
+    return toast(err.message, true);
+  }
+
+  let secretsPane = null;
+  let peersPane = null;
+  let machinePane = null;
+  let tabs = null;
+  let lanState = { enabled: false, found: [] };
+  let lanTimer = null;
+
+  try {
+    lanState = await api('/api/team/lan');
+  } catch (_) { /* the tab simply shows it as off */ }
+
+  /** What the panes actually care about: who is reachable right now. */
+  const lanSignature = (state) => (state.found || [])
+    .map((m) => `${m.fingerprint}:${m.verified}`).sort().join('|') + `#${state.enabled}`;
+
+  /**
+   * Refreshes the discovered list while the dialog is open and LAN is on.
+   *
+   * Redrawing only when the reachable set changes is not just tidiness: these
+   * draws rebuild every row from scratch, so a redraw on every tick would
+   * replay each row's entrance animation every four seconds.
+   */
+  function pollLan() {
+    clearInterval(lanTimer);
+    let previous = lanSignature(lanState);
+    lanTimer = setInterval(async () => {
+      if ($('#modal-backdrop').classList.contains('hidden')) return clearInterval(lanTimer);
+      if (!lanState.enabled) return;
+      try {
+        const next = await api('/api/team/lan');
+        const signature = lanSignature(next);
+        lanState = next;
+        if (signature === previous) return;
+        previous = signature;
+        if (machinePane && !machinePane.classList.contains('hidden')) drawMachine();
+        drawSecrets();
+      } catch (_) {}
+    }, 4000);
+  }
+
+  async function reload() {
+    data = await api('/api/team');
+    drawSecrets();
+    drawPeers();
+    drawMachine();
+  }
+
+  const verifiedPeers = () => data.peers.filter((p) => p.verified);
+
+  /* ---------------------------------------------------------- secrets */
+
+  function drawSecrets() {
+    secretsPane.innerHTML = '';
+
+    if (!data.secrets.length) {
+      secretsPane.appendChild(el('p', 'hint',
+        'Nothing in the vault yet. Secrets here are encrypted on disk and can be sealed for a verified teammate.'));
+    }
+
+    const list = el('div', 'vault-list');
+    data.secrets.forEach((s, i) => {
+      const row = el('div', 'vault-row');
+      row.style.animationDelay = `${Math.min(i, 8) * 40}ms`;
+
+      const pick = document.createElement('input');
+      pick.type = 'checkbox';
+      pick.className = 'vault-pick';
+      pick.dataset.id = s.id;
+      row.appendChild(pick);
+
+      const main = el('div', 'vault-main');
+      const title = el('div', 'vault-name');
+      title.appendChild(el('span', null, s.name));
+      if (s.from) title.appendChild(el('span', 'gh-tag muted', `from ${s.from}`));
+      main.appendChild(title);
+      const value = el('div', 'vault-value', '••••••••••••');
+      main.appendChild(value);
+      if (s.note) main.appendChild(el('div', 'gh-source', s.note));
+      row.appendChild(main);
+
+      const actions = el('div', 'vault-actions');
+      const reveal = el('button', 'ghost-btn small', 'Reveal');
+      reveal.onclick = async () => {
+        if (reveal.textContent === 'Hide') {
+          value.textContent = '••••••••••••';
+          value.classList.remove('shown');
+          reveal.textContent = 'Reveal';
+          return;
+        }
+        try {
+          const full = await api(`/api/team/secrets/${s.id}/reveal`, { method: 'POST' });
+          value.textContent = full.value;
+          value.classList.add('shown');
+          reveal.textContent = 'Hide';
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+      const copy = el('button', 'ghost-btn small', 'Copy');
+      copy.onclick = async () => {
+        try {
+          const full = await api(`/api/team/secrets/${s.id}/reveal`, { method: 'POST' });
+          await navigator.clipboard.writeText(full.value);
+          toast(`${s.name} copied`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+      const drop = el('button', 'ghost-btn small danger', 'Delete');
+      drop.onclick = async () => {
+        if (drop.textContent !== 'Sure?') { drop.textContent = 'Sure?'; setTimeout(() => { drop.textContent = 'Delete'; }, 2500); return; }
+        try {
+          await api(`/api/team/secrets/${s.id}`, { method: 'DELETE' });
+          await reload();
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+      actions.append(reveal, copy, drop);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+    secretsPane.appendChild(list);
+
+    /* --- new secret --- */
+    const form = el('div', 'vault-form');
+    form.appendChild(el('label', null, 'Add a secret'));
+    const nameIn = document.createElement('input');
+    nameIn.placeholder = 'Name — e.g. Staging database password';
+    const valueIn = document.createElement('input');
+    valueIn.type = 'password';
+    valueIn.placeholder = 'Value';
+    valueIn.autocomplete = 'off';
+    const noteIn = document.createElement('input');
+    noteIn.placeholder = 'Note (optional)';
+    const add = el('button', 'primary-btn small', 'Add to vault');
+    add.onclick = async () => {
+      try {
+        await api('/api/team/secrets', {
+          method: 'POST',
+          body: { name: nameIn.value, value: valueIn.value, note: noteIn.value },
+        });
+        nameIn.value = valueIn.value = noteIn.value = '';
+        await reload();
+        toast('Added to the vault');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    form.append(nameIn, valueIn, noteIn, add);
+    secretsPane.appendChild(form);
+
+    /* --- share --- */
+    const share = el('div', 'vault-share');
+    share.appendChild(el('label', null, 'Share the ticked secrets with'));
+
+    if (!verifiedPeers().length) {
+      share.appendChild(el('p', 'hint',
+        data.peers.length
+          ? 'No verified teammates yet — verify one on the Teammates tab first.'
+          : 'No teammates yet. Add one on the Teammates tab.'));
+    } else {
+      const chooser = el('div', 'peer-chooser');
+      for (const p of verifiedPeers()) {
+        const label = el('label', 'peer-choice');
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.dataset.peer = p.id;
+        label.append(cb, el('span', null, p.name));
+        chooser.appendChild(label);
+      }
+      share.appendChild(chooser);
+
+      const make = el('button', 'primary-btn small', 'Create encrypted bundle');
+      const out = el('textarea', 'bundle-out hidden');
+      out.readOnly = true;
+      make.onclick = async () => {
+        const secretIds = [...secretsPane.querySelectorAll('.vault-pick:checked')].map((c) => c.dataset.id);
+        const peerIds = [...share.querySelectorAll('input[data-peer]:checked')].map((c) => c.dataset.peer);
+        try {
+          const bundle = await api('/api/team/share', { method: 'POST', body: { secretIds, peerIds } });
+          out.value = JSON.stringify(bundle);
+          out.classList.remove('hidden');
+          await navigator.clipboard.writeText(out.value).catch(() => {});
+          toast('Bundle created and copied — send it however you like');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      };
+      share.append(make, out);
+      share.appendChild(el('p', 'hint',
+        'The bundle is already encrypted for those teammates only, so it is safe to send over chat or email.'));
+
+      // A verified teammate who is also on the network right now can be handed
+      // the bundle directly, skipping the copy-and-paste.
+      const online = (lanState.found || []).filter((m) => m.verified);
+      if (lanState.enabled && online.length) {
+        const direct = el('div', 'lan-send');
+        direct.appendChild(el('label', null, 'Or send straight over the local network'));
+        for (const m of online) {
+          const go = el('button', 'ghost-btn small', `Send to ${m.peerName}`);
+          go.onclick = async () => {
+            const secretIds = [...secretsPane.querySelectorAll('.vault-pick:checked')].map((c) => c.dataset.id);
+            if (!secretIds.length) return toast('Tick the secrets to send first', true);
+            go.disabled = true;
+            go.textContent = 'Sending…';
+            try {
+              const res = await api('/api/team/lan/send', {
+                method: 'POST',
+                body: { secretIds, peerId: m.peerId, fingerprint: m.fingerprint },
+              });
+              toast(`Delivered ${res.imported} secret(s) to ${m.peerName}`);
+            } catch (err) {
+              toast(err.message, true);
+            } finally {
+              go.disabled = false;
+              go.textContent = `Send to ${m.peerName}`;
+            }
+          };
+          direct.appendChild(go);
+        }
+        share.appendChild(direct);
+      }
+    }
+    secretsPane.appendChild(share);
+  }
+
+  /* ---------------------------------------------------------- teammates */
+
+  function drawPeers() {
+    peersPane.innerHTML = '';
+
+    if (!data.peers.length) {
+      peersPane.appendChild(el('p', 'hint', 'No teammates yet. Paste the invite they sent you below.'));
+    }
+
+    const list = el('div', 'vault-list');
+    data.peers.forEach((p, i) => {
+      const row = el('div', 'vault-row');
+      row.style.animationDelay = `${Math.min(i, 8) * 40}ms`;
+
+      const main = el('div', 'vault-main');
+      const title = el('div', 'vault-name');
+      title.appendChild(el('span', null, p.name));
+      title.appendChild(el('span', p.verified ? 'gh-tag ok' : 'gh-tag', p.verified ? 'verified' : 'unverified'));
+      main.appendChild(title);
+      main.appendChild(el('div', 'fingerprint', p.fingerprint));
+      row.appendChild(main);
+
+      const actions = el('div', 'vault-actions');
+      if (!p.verified) {
+        const verify = el('button', 'primary-btn small', 'Verify');
+        verify.onclick = () => {
+          const form = el('div', 'verify-form');
+          form.appendChild(el('div', 'gh-source',
+            'Ask them to read their fingerprint out loud — on a call, in person, anywhere but here — and type it in.'));
+          const input = document.createElement('input');
+          input.placeholder = 'ABCD-1234-…';
+          input.spellcheck = false;
+          const ok = el('button', 'primary-btn small', 'Confirm');
+          const err = el('div', 'gh-warn hidden');
+          ok.onclick = async () => {
+            try {
+              await api(`/api/team/peers/${p.id}/verify`, { method: 'POST', body: { fingerprint: input.value } });
+              toast(`${p.name} verified`);
+              await reload();
+            } catch (e) {
+              err.textContent = e.message;
+              err.classList.remove('hidden');
+            }
+          };
+          input.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); ok.click(); } };
+          form.append(input, ok, err);
+          row.appendChild(form);
+          verify.disabled = true;
+          setTimeout(() => input.focus(), 60);
+        };
+        actions.appendChild(verify);
+      }
+      const drop = el('button', 'ghost-btn small danger', 'Remove');
+      drop.onclick = async () => {
+        if (drop.textContent !== 'Sure?') { drop.textContent = 'Sure?'; setTimeout(() => { drop.textContent = 'Remove'; }, 2500); return; }
+        await api(`/api/team/peers/${p.id}`, { method: 'DELETE' });
+        await reload();
+      };
+      actions.appendChild(drop);
+      row.appendChild(actions);
+      list.appendChild(row);
+    });
+    peersPane.appendChild(list);
+
+    const form = el('div', 'vault-form');
+    form.appendChild(el('label', null, 'Add a teammate'));
+    const nameIn = document.createElement('input');
+    nameIn.placeholder = 'What to call them';
+    const inviteIn = document.createElement('textarea');
+    inviteIn.placeholder = 'Paste the invite they sent you';
+    inviteIn.rows = 3;
+    const add = el('button', 'primary-btn small', 'Add teammate');
+    add.onclick = async () => {
+      let invite;
+      try {
+        invite = JSON.parse(inviteIn.value.trim());
+      } catch (_) {
+        return toast('That invite is not valid — paste the whole thing', true);
+      }
+      try {
+        const res = await api('/api/team/peers', {
+          method: 'POST',
+          body: { signPublic: invite.signPublic, boxPublic: invite.boxPublic, name: nameIn.value || invite.name },
+        });
+        inviteIn.value = '';
+        nameIn.value = '';
+        await reload();
+        if (res.warning) toast(res.warning, true);
+        else toast(`${res.peer.name} added — verify their fingerprint next`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    form.append(nameIn, inviteIn, add);
+    peersPane.appendChild(form);
+
+    /* --- receive --- */
+    const receive = el('div', 'vault-form');
+    receive.appendChild(el('label', null, 'Receive a bundle'));
+    const bundleIn = document.createElement('textarea');
+    bundleIn.placeholder = 'Paste an encrypted bundle a teammate sent you';
+    bundleIn.rows = 3;
+    const open = el('button', 'primary-btn small', 'Open bundle');
+    open.onclick = async () => {
+      let bundle;
+      try {
+        bundle = JSON.parse(bundleIn.value.trim());
+      } catch (_) {
+        return toast('That is not a valid bundle', true);
+      }
+      try {
+        const res = await api('/api/team/receive', { method: 'POST', body: { bundle } });
+        bundleIn.value = '';
+        await reload();
+        toast(res.imported.length
+          ? `Imported ${res.imported.length} secret(s) from ${res.from}`
+          : 'Nothing in that bundle was for this machine', !res.imported.length);
+        tabs.select('secrets');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    receive.append(bundleIn, open);
+    peersPane.appendChild(receive);
+  }
+
+  /* ---------------------------------------------------------- this machine */
+
+  function drawMachine() {
+    machinePane.innerHTML = '';
+
+    const form = el('div', 'vault-form');
+    form.appendChild(el('label', null, 'What teammates should call this machine'));
+    const nameIn = document.createElement('input');
+    nameIn.value = data.me.name || '';
+    nameIn.placeholder = 'e.g. Dana — laptop';
+    nameIn.onchange = async () => {
+      try {
+        await api('/api/team/name', { method: 'POST', body: { name: nameIn.value } });
+        await reload();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    form.appendChild(nameIn);
+    machinePane.appendChild(form);
+
+    const idBox = el('div', 'gh-account');
+    const who = el('div', 'gh-who');
+    who.appendChild(el('strong', null, 'This machine’s fingerprint'));
+    who.appendChild(el('div', 'fingerprint big', data.me.fingerprint || '—'));
+    who.appendChild(el('span', 'gh-source',
+      'Read this out to a teammate so they can verify you. It is not a secret.'));
+    idBox.append(el('span', 'gh-dot on'), who);
+    machinePane.appendChild(idBox);
+
+    const inviteBtn = el('button', 'primary-btn small', 'Copy my invite');
+    inviteBtn.onclick = async () => {
+      try {
+        const invite = await api('/api/team/invite');
+        await navigator.clipboard.writeText(JSON.stringify(invite));
+        toast('Invite copied — send it to your teammate');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    machinePane.appendChild(inviteBtn);
+    machinePane.appendChild(el('p', 'hint',
+      'An invite contains only public keys. Sending it to the wrong person costs you nothing.'));
+
+    /* --- lan --- */
+    const lanBox = el('div', 'vault-form');
+    const lanHead = el('div', 'input-row');
+    lanHead.appendChild(el('label', null, 'Share over the local network'));
+    const toggle = el('button', 'ghost-btn small', lanState.enabled ? 'Turn off' : 'Turn on');
+    toggle.onclick = async () => {
+      toggle.disabled = true;
+      try {
+        lanState = await api('/api/team/lan', { method: 'POST', body: { on: !lanState.enabled } });
+        drawMachine();
+        if (lanState.enabled) pollLan();
+      } catch (err) {
+        toast(err.message, true);
+        toggle.disabled = false;
+      }
+    };
+    lanHead.append(el('span', 'spacer'), toggle);
+    lanBox.appendChild(lanHead);
+    lanBox.appendChild(el('p', 'hint',
+      'Announces this machine to teammates on the same network and accepts bundles from them. '
+      + 'Only bundles from teammates you have already verified are ever opened, so this stays off until you want it.'));
+
+    if (lanState.error) lanBox.appendChild(el('div', 'gh-warn', lanState.error));
+
+    if (lanState.enabled) {
+      const found = lanState.found || [];
+      if (!found.length) {
+        lanBox.appendChild(el('div', 'gh-loading', 'No other machines seen yet.'));
+      }
+      for (const m of found) {
+        const row = el('div', 'vault-row');
+        const main = el('div', 'vault-main');
+        const title = el('div', 'vault-name');
+        title.appendChild(el('span', null, m.peerName || m.name || 'Unnamed machine'));
+        title.appendChild(el('span', m.verified ? 'gh-tag ok' : 'gh-tag',
+          m.verified ? 'verified' : m.peerId ? 'unverified' : 'not a teammate'));
+        main.appendChild(title);
+        main.appendChild(el('div', 'fingerprint', m.fingerprint));
+        main.appendChild(el('span', 'gh-source', `${m.address}:${m.port}`));
+        row.appendChild(main);
+        lanBox.appendChild(row);
+      }
+      lanBox.appendChild(el('p', 'hint',
+        'Seeing a machine here proves nothing about who it is. Add it as a teammate and check the '
+        + 'fingerprint with them before sending anything.'));
+    }
+    machinePane.appendChild(lanBox);
+
+    const danger = el('div', 'danger-zone');
+    danger.appendChild(el('label', null, 'Reset'));
+    danger.appendChild(el('p', 'hint',
+      'Destroys this machine’s identity, its vault and every teammate. Secrets you have not shared elsewhere are gone for good.'));
+    const reset = el('button', 'ghost-btn small danger', 'Reset team data');
+    reset.onclick = async () => {
+      if (reset.textContent !== 'Really reset?') {
+        reset.textContent = 'Really reset?';
+        setTimeout(() => { reset.textContent = 'Reset team data'; }, 3000);
+        return;
+      }
+      try {
+        await api('/api/team/reset', { method: 'POST' });
+        await reload();
+        toast('Team data reset');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    danger.appendChild(reset);
+    machinePane.appendChild(danger);
+  }
+
+  openModal('Team secrets', (body) => {
+    tabs = buildModalTabs(body, [
+      { id: 'secrets', label: 'Secrets', build: () => (secretsPane = el('div', 'pane-body')) },
+      { id: 'peers', label: 'Teammates', build: () => (peersPane = el('div', 'pane-body')) },
+      { id: 'machine', label: 'This machine', build: () => (machinePane = el('div', 'pane-body')) },
+    ]);
+    drawSecrets();
+    drawPeers();
+    drawMachine();
+  }, [{ label: 'Done', cls: 'primary-btn', onClick: (close) => close() }]);
+
+  tabs.select(startTab || 'secrets', true);
+}
+
+/** Marks a project row so the eye can find it right after it appears. */
+function flashProject(id) {
+  state.justAdded = id;
+  renderSidebar();
+  setTimeout(() => {
+    if (state.justAdded !== id) return;
+    state.justAdded = null;
+    renderSidebar();
+  }, 1600);
 }
 
 /* --------------------------------------------------------------- wiring */
@@ -2585,8 +3781,10 @@ function wireSplitDivider() {
 
 function wireUi() {
   $('#filter').oninput = (e) => { state.filter = e.target.value; renderSidebar(); };
-  $('#btn-add').onclick = openAddDialog;
-  $('#empty-add').onclick = openAddDialog;
+  $('#btn-add').onclick = () => openAddDialog('folder');
+  $('#empty-add').onclick = () => openAddDialog('folder');
+  $('#empty-clone').onclick = () => openAddDialog('clone');
+  $('#btn-team').onclick = () => openTeamDialog();
   $('#btn-finder').onclick = () => {
     const p = activeProject();
     if (p) api('/api/reveal', { method: 'POST', body: { id: p.id, rel: '.' } });
@@ -2831,33 +4029,35 @@ function wireUi() {
       return;
     }
 
-    const metaOnly = (e.metaKey && !e.ctrlKey);
-    if (metaOnly && e.key === 'k') { e.preventDefault(); return openPalette(); }
-    if (metaOnly && e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); return openPalette('>'); }
+    /*
+     * Never a bare Ctrl. Terminals need Ctrl combos: Ctrl+[ IS Escape (how you
+     * interrupt Claude), Ctrl+B/Ctrl+K are line editing, Ctrl+\ quits. Treating
+     * Ctrl as a shortcut modifier swallowed all of them before they reached the
+     * pty. See hasMod() for what each platform uses instead.
+     */
+    const mod = hasMod(e);
+    if (mod && e.key.toLowerCase() === 'k') { e.preventDefault(); return openPalette(); }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'p') { e.preventDefault(); return openPalette('>'); }
 
     if (e.key === 'Escape') closeModal();
 
-    /*
-     * ⌘ only — never Ctrl. Terminals need Ctrl combos: Ctrl+[ IS Escape (how
-     * you interrupt Claude), Ctrl+B/Ctrl+K are line editing, Ctrl+\ quits.
-     * Treating Ctrl as a shortcut modifier swallowed all of them before they
-     * reached the pty.
-     */
-    const meta = e.metaKey && !e.ctrlKey;
-    if (!meta) return;
+    if (!mod) return;
     const target = e.target;
     const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
 
-    if (e.key >= '1' && e.key <= String(TABS.length)) {
+    // e.code, not e.key: Ctrl+Alt+1 on a non-US layout can report as something
+    // other than "1", and the row of digits is what the user actually pressed.
+    const digit = /^Digit([1-9])$/.exec(e.code || '');
+    if (digit && Number(digit[1]) <= TABS.length) {
       e.preventDefault();
-      showTab(TABS[Number(e.key) - 1].id, e.altKey ? otherSlot() : state.focusedSlot);
+      showTab(TABS[Number(digit[1]) - 1].id, otherPane(e) ? otherSlot() : state.focusedSlot);
     }
     if (e.key === '\\') {
       e.preventDefault();
       if (e.shiftKey) swapSlots();
       else toggleSplit();
     }
-    if (state.split && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.altKey) {
+    if (state.split && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && otherPane(e)) {
       e.preventDefault();
       state.focusedSlot = e.key === 'ArrowLeft' ? 'a' : 'b';
       state.activeTab = slotTab(state.focusedSlot);
@@ -2992,7 +4192,7 @@ function buildCommands() {
     for (const tab of TABS.filter((t) => tabsFor(p.id).includes(t.id))) {
       add({
         id: `tab:${tab.id}`, title: `Go to ${tab.label}`, group: 'Navigation',
-        icon: tab.id, hint: `⌘${TABS.findIndex((x) => x.id === tab.id) + 1}`,
+        icon: tab.id, hint: keyHint(`⌘${TABS.findIndex((x) => x.id === tab.id) + 1}`),
         run: () => showTab(tab.id, state.focusedSlot),
       });
     }
@@ -3002,10 +4202,10 @@ function buildCommands() {
 
   // View
   add({ id: 'view:split', title: state.split ? 'Turn off split view' : 'Split view', group: 'View',
-    icon: 'files', hint: '⌘\\', run: toggleSplit });
-  if (state.split) add({ id: 'view:swap', title: 'Swap panes', group: 'View', icon: 'files', hint: '⌘⇧\\', run: swapSlots });
+    icon: 'files', hint: keyHint('⌘\\'), run: toggleSplit });
+  if (state.split) add({ id: 'view:swap', title: 'Swap panes', group: 'View', icon: 'files', hint: keyHint('⌘⇧\\'), run: swapSlots });
   add({ id: 'view:sidebar', title: state.collapsed ? 'Expand sidebar' : 'Collapse sidebar', group: 'View',
-    icon: 'files', hint: '⌘B', run: () => $('#btn-collapse').click() });
+    icon: 'files', hint: keyHint('⌘B'), run: () => $('#btn-collapse').click() });
   add({ id: 'view:reload', title: 'Reload window', group: 'View', icon: 'run', run: () => location.reload() });
 
   // Themes
@@ -3021,12 +4221,23 @@ function buildCommands() {
     run: () => switchProfile(prof.id),
   });
 
+  // Getting a project in the first place — reachable with none selected, which
+  // is exactly when you need them.
+  add({ id: 'act:add', title: 'Add projects…', group: 'Project', icon: 'files', run: () => openAddDialog('folder') });
+  add({ id: 'act:clone', title: 'Clone a repository from GitHub…', group: 'Project', icon: 'git',
+    run: () => openAddDialog('clone') });
+  add({ id: 'team:secrets', title: 'Team: shared secrets…', group: 'Team', icon: 'settings',
+    run: () => openTeamDialog('secrets') });
+  add({ id: 'team:peers', title: 'Team: teammates…', group: 'Team', icon: 'settings',
+    run: () => openTeamDialog('peers') });
+  add({ id: 'team:me', title: 'Team: this machine’s fingerprint', group: 'Team', icon: 'settings',
+    run: () => openTeamDialog('machine') });
+
   if (!p) return cmds;
 
   // Project-scoped actions
-  add({ id: 'act:finder', title: 'Reveal project in Finder', group: 'Project', icon: 'files',
+  add({ id: 'act:finder', title: `Reveal project in ${FILE_MANAGER}`, group: 'Project', icon: 'files',
     run: () => api('/api/reveal', { method: 'POST', body: { id: p.id, rel: '.' } }) });
-  add({ id: 'act:add', title: 'Add projects…', group: 'Project', icon: 'files', run: openAddDialog });
   add({ id: 'act:settings', title: 'Project settings', group: 'Project', icon: 'settings', run: () => showTab('settings') });
 
   // Claude
@@ -3069,7 +4280,7 @@ function buildCommands() {
   });
 
   // Clipboard + Todo shortcuts
-  add({ id: 'clip:grab', title: 'Clipboard: Save current clipboard', group: 'Clipboard', icon: 'files', hint: '⌘⇧C', run: grabClip });
+  add({ id: 'clip:grab', title: 'Clipboard: Save current clipboard', group: 'Clipboard', icon: 'files', hint: keyHint('⌘⇧C'), run: grabClip });
   add({ id: 'clip:new', title: 'Clipboard: New clip…', group: 'Clipboard', icon: 'files', run: () => openClipEditor(null) });
   add({ id: 'todo:add', title: 'Todo: Add task…', group: 'Todo', icon: 'todo', run: () => { showTab('todo'); setTimeout(() => $('#todo-input').focus(), 200); } });
 

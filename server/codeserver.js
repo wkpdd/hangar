@@ -1,25 +1,22 @@
 'use strict';
 
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const fs = require('fs');
 const net = require('net');
-const os = require('os');
 const path = require('path');
 
-const CANDIDATES = [
-  '/opt/homebrew/bin/code-server',
-  '/usr/local/bin/code-server',
-  path.join(os.homedir(), '.local/bin/code-server'),
-];
+const shell = require('./shell');
 
 function findBinary() {
-  for (const c of CANDIDATES) {
+  for (const c of shell.homeBinCandidates('code-server')) {
     if (fs.existsSync(c)) return c;
   }
-  const which = spawnSync('/bin/zsh', ['-lc', 'command -v code-server'], { encoding: 'utf8' });
-  const found = (which.stdout || '').trim();
-  return found && fs.existsSync(found) ? found : null;
+  return shell.which('code-server');
 }
+
+const INSTALL_HINT = shell.isWindows
+  ? 'code-server is not installed. Run:  npm install -g code-server'
+  : 'code-server is not installed. Run:  brew install code-server';
 
 function portFree(port) {
   return new Promise((resolve) => {
@@ -120,7 +117,7 @@ class CodeServer {
     const bin = findBinary();
     if (!bin) {
       this.state = 'missing';
-      this.error = 'code-server is not installed. Run:  brew install code-server';
+      this.error = INSTALL_HINT;
       return this.info();
     }
     this.binary = bin;
@@ -142,6 +139,10 @@ class CodeServer {
     ], {
       env: { ...process.env, DISABLE_TELEMETRY: 'true' },
       stdio: ['ignore', 'pipe', 'pipe'],
+      // The npm global install is a .cmd shim, which Windows can only start
+      // through a shell.
+      shell: bin.toLowerCase().endsWith('.cmd'),
+      windowsHide: true,
     });
 
     const onOut = (buf) => {

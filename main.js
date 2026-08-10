@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, shell, Menu, dialog, session } = require('electron');
+const { app, BrowserWindow, shell, Menu, dialog, session, ipcMain } = require('electron');
 const os = require('os');
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
@@ -9,6 +9,8 @@ const path = require('path');
 
 const PORT = Number(process.env.HANGAR_PORT || 7788);
 const URL = `http://127.0.0.1:${PORT}`;
+const isMac = process.platform === 'darwin';
+const isWindows = process.platform === 'win32';
 
 let serverProc = null;
 let win = null;
@@ -16,19 +18,28 @@ let win = null;
 /**
  * The server runs under the user's own Node, not Electron's, so node-pty
  * loads the prebuild it was installed for and `claude`/`npx` resolve exactly
- * as they do in Terminal.app.
+ * as they do in the user's own terminal.
  */
 function findNode() {
-  const candidates = [
-    '/opt/homebrew/bin/node',
-    '/usr/local/bin/node',
-    '/usr/bin/node',
-  ];
-  for (const c of candidates) if (fs.existsSync(c)) return c;
-  const which = spawnSync('/bin/zsh', ['-lc', 'command -v node'], { encoding: 'utf8' });
-  const found = (which.stdout || '').trim();
+  const candidates = isWindows
+    ? [
+        path.join(process.env.ProgramFiles || 'C:\\Program Files', 'nodejs', 'node.exe'),
+        path.join(process.env.LOCALAPPDATA || '', 'Programs', 'nodejs', 'node.exe'),
+        path.join(os.homedir(), 'scoop', 'shims', 'node.exe'),
+      ]
+    : ['/opt/homebrew/bin/node', '/usr/local/bin/node', '/usr/bin/node'];
+  for (const c of candidates) if (c && fs.existsSync(c)) return c;
+
+  const which = isWindows
+    ? spawnSync('where', ['node'], { encoding: 'utf8', windowsHide: true })
+    : spawnSync('/bin/zsh', ['-lc', 'command -v node'], { encoding: 'utf8' });
+  const found = (which.stdout || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
   return found && fs.existsSync(found) ? found : null;
 }
+
+const INSTALL_NODE_HINT = isWindows
+  ? 'Hangar needs Node.js to run its backend.\n\nInstall it from https://nodejs.org and restart Hangar.'
+  : 'Hangar needs Node.js to run its backend.\n\nInstall it with:  brew install node';
 
 function portInUse(port) {
   return new Promise((resolve) => {
@@ -54,10 +65,7 @@ async function startServer() {
 
   const nodeBin = findNode();
   if (!nodeBin) {
-    dialog.showErrorBox(
-      'Node.js not found',
-      'Hangar needs Node.js to run its backend.\n\nInstall it with:  brew install node'
-    );
+    dialog.showErrorBox('Node.js not found', INSTALL_NODE_HINT);
     app.quit();
     return { failed: true };
   }
@@ -67,6 +75,7 @@ async function startServer() {
     cwd: __dirname,
     env: { ...process.env, ELECTRON_RUN_AS_NODE: undefined, HANGAR_PORT: String(PORT) },
     stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
   });
   serverProc.stdout.on('data', (d) => process.stdout.write(`[server] ${d}`));
   serverProc.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
@@ -134,6 +143,62 @@ function allowFramingForPanels() {
   });
 }
 
+/**
+ * Both title bars are hidden so the app can draw its own. The UI already
+ * reserves a 22px strip across the top for that: on macOS the traffic lights
+ * sit in it at the left, on Windows the Controls Overlay fills the same strip
+ * at the right, so neither covers the toolbar underneath.
+ */
+const TITLEBAR_INSET = 22;
+
+function chromeOptions() {
+  if (isMac) {
+    return {
+      // Transparent + vibrancy so the Glass theme can show the macOS frosted
+      // backdrop. Every other theme paints an opaque background in CSS, so this
+      // is invisible unless Glass is active.
+      transparent: true,
+      backgroundColor: '#00000000',
+      vibrancy: 'under-window',
+      visualEffectState: 'active',
+      titleBarStyle: 'hiddenInset',
+      trafficLightPosition: { x: 12, y: TITLEBAR_INSET / 2 + 3 },
+    };
+  }
+  if (isWindows) {
+    return {
+      backgroundColor: '#0f1216',
+      // A visible menu bar would sit inside the client area and fight the
+      // overlay for the top strip; Alt still summons it, and the accelerators
+      // keep working while it is hidden.
+      autoHideMenuBar: true,
+      titleBarStyle: 'hidden',
+      titleBarOverlay: {
+        color: '#0f1216',
+        symbolColor: '#8b95a5',
+        height: TITLEBAR_INSET,
+      },
+    };
+  }
+  return { backgroundColor: '#0f1216' };
+}
+
+/**
+ * The page asks for a folder; the OS chooser answers. Parented to the window so
+ * it behaves as a real sheet on macOS and a modal dialog on Windows, which is
+ * the whole reason this goes through Electron rather than the backend.
+ */
+ipcMain.handle('hangar:pick-folder', async (_event, opts) => {
+  const result = await dialog.showOpenDialog(win, {
+    title: (opts && opts.title) || 'Choose a project folder',
+    defaultPath: (opts && opts.defaultPath) || undefined,
+    buttonLabel: (opts && opts.buttonLabel) || undefined,
+    properties: ['openDirectory', 'createDirectory'],
+  });
+  if (result.canceled || !result.filePaths.length) return null;
+  return result.filePaths[0];
+});
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1440,
@@ -141,19 +206,12 @@ function createWindow() {
     minWidth: 900,
     minHeight: 600,
     show: false,
-    // Transparent + vibrancy so the Glass theme can show the macOS frosted
-    // backdrop. Every other theme paints an opaque background in CSS, so this
-    // is invisible unless Glass is active.
-    transparent: true,
-    backgroundColor: '#00000000',
-    vibrancy: 'under-window',
-    visualEffectState: 'active',
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 12, y: 14 },
+    ...chromeOptions(),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
       spellcheck: false,
+      preload: path.join(__dirname, 'preload.js'),
     },
   });
 
@@ -182,17 +240,25 @@ app.setAboutPanelOptions({
 });
 
 function buildMenu() {
+  const appMenu = isMac
+    ? {
+        label: 'Hangar',
+        submenu: [
+          { role: 'about' },
+          { type: 'separator' },
+          { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
+          { type: 'separator' },
+          { role: 'quit' },
+        ],
+      }
+    : {
+        // hide/hideOthers/unhide are macOS-only roles.
+        label: '&File',
+        submenu: [{ role: 'about' }, { type: 'separator' }, { role: 'quit' }],
+      };
+
   const template = [
-    {
-      label: 'Hangar',
-      submenu: [
-        { role: 'about' },
-        { type: 'separator' },
-        { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
-        { type: 'separator' },
-        { role: 'quit' },
-      ],
-    },
+    appMenu,
     {
       label: 'View',
       submenu: [

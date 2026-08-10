@@ -4,12 +4,16 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { defaultShell } = require('./shell');
+
 /**
  * npm may skip node-pty's postinstall (allow-scripts policy), which leaves
  * spawn-helper without its execute bit and makes every spawn fail with
- * "posix_spawnp failed". Restore it before the module is loaded.
+ * "posix_spawnp failed". Restore it before the module is loaded. Windows uses
+ * ConPTY and has no spawn-helper, so there is nothing to heal there.
  */
 function healSpawnHelper() {
+  if (process.platform === 'win32') return;
   const base = path.join(require.resolve('node-pty/package.json'), '..');
   const candidates = [
     path.join(base, 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper'),
@@ -180,20 +184,16 @@ class PtyManager {
   }
 }
 
-/** Login-shell environment so PATH matches what the user sees in Terminal.app. */
+/** Login-shell environment so PATH matches what the user sees in their terminal. */
 function shellEnv(extra) {
   const env = { ...process.env, ...extra };
   env.TERM = 'xterm-256color';
   env.COLORTERM = 'truecolor';
-  env.LANG = env.LANG || 'en_US.UTF-8';
+  if (process.platform !== 'win32') env.LANG = env.LANG || 'en_US.UTF-8';
   // Electron injects these; they confuse child tooling.
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.ELECTRON_NO_ATTACH_CONSOLE;
   return env;
-}
-
-function defaultShell() {
-  return process.env.SHELL || '/bin/zsh';
 }
 
 module.exports = { PtyManager, shellEnv, defaultShell, healSpawnHelper };

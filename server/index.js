@@ -5,14 +5,19 @@ const http = require('http');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { spawn, spawnSync } = require('child_process');
+const { spawn } = require('child_process');
 const { WebSocketServer } = require('ws');
 
 const config = require('./config');
-const { PtyManager, shellEnv, defaultShell } = require('./ptyman');
+const { PtyManager, shellEnv } = require('./ptyman');
+const { commandShell, interactiveShell, quoteArg, which, runCapture, isWindows } = require('./shell');
 const { CodeServer } = require('./codeserver');
 const todos = require('./todos');
 const clips = require('./clips');
+const clone = require('./clone');
+const github = require('./github');
+const team = require('./team');
+const lan = require('./lan');
 const profiles = require('./profiles');
 const capabilities = require('./capabilities');
 const git = require('./git');
@@ -98,6 +103,135 @@ app.post('/api/projects/add', (req, res) => {
   res.json({ project, projects: cfg.projects });
 });
 
+/* ---------------------------------------------------------------- team */
+
+/** Every one of these can throw a message meant for a person; send it as-is. */
+function teamRoute(handler) {
+  return (req, res) => {
+    try {
+      res.json(handler(req));
+    } catch (err) {
+      res.status(400).json({ error: err.message });
+    }
+  };
+}
+
+app.get('/api/team', teamRoute(() => ({
+  me: team.me(),
+  peers: team.listPeers(),
+  secrets: team.listSecrets(),
+})));
+
+app.post('/api/team/name', teamRoute((req) => team.setName(req.body.name)));
+app.get('/api/team/invite', teamRoute(() => team.invite()));
+
+app.post('/api/team/peers', teamRoute((req) => team.addPeer(req.body)));
+app.post('/api/team/peers/:id/verify', teamRoute((req) => team.verifyPeer(req.params.id, req.body.fingerprint)));
+app.delete('/api/team/peers/:id', teamRoute((req) => team.removePeer(req.params.id)));
+
+app.post('/api/team/secrets', teamRoute((req) => ({ secrets: team.saveSecret(req.body) })));
+app.delete('/api/team/secrets/:id', teamRoute((req) => ({ secrets: team.removeSecret(req.params.id) })));
+
+/**
+ * Deliberately a POST: a secret's value should not end up in a URL, where it
+ * would be the one part of a request that tends to get logged.
+ */
+app.post('/api/team/secrets/:id/reveal', teamRoute((req) => team.revealSecret(req.params.id)));
+
+app.get('/api/team/lan', teamRoute(() => lan.status()));
+app.post('/api/team/lan', teamRoute((req) => (req.body.on ? lan.start() : lan.stop())));
+
+app.post('/api/team/lan/send', async (req, res) => {
+  try {
+    const bundle = team.makeBundle({ secretIds: req.body.secretIds, peerIds: [req.body.peerId] });
+    const result = await lan.send(req.body.fingerprint, bundle);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/team/share', teamRoute((req) => team.makeBundle(req.body)));
+app.post('/api/team/receive', teamRoute((req) => team.openBundle(req.body.bundle)));
+app.post('/api/team/reset', teamRoute(() => team.reset()));
+
+/* ---------------------------------------------------------------- clone */
+
+/** Registers a freshly cloned folder, so the project exists the moment git is done. */
+function adoptClone(job) {
+  const cfg = config.load();
+  const existing = cfg.projects.find((p) => p.path === job.dir);
+  if (existing) return existing;
+  const project = config.normalizeProject({ path: job.dir, name: job.name });
+  cfg.projects.push(project);
+  config.save(cfg);
+  return project;
+}
+
+app.get('/api/github/account', async (req, res) => {
+  res.json(await github.account({ fresh: req.query.fresh === '1' }));
+});
+
+app.get('/api/github/repos', async (req, res) => {
+  res.json(await github.repos({ fresh: req.query.fresh === '1' }));
+});
+
+/** The token arrives in the body and goes straight to the OS credential store. */
+app.post('/api/github/connect', async (req, res) => {
+  const result = await github.connect(req.body.token);
+  if (!result.ok) return res.status(400).json({ error: result.error });
+  res.json({ ...result, account: await github.account({ fresh: true }) });
+});
+
+app.post('/api/github/disconnect', async (req, res) => {
+  const result = github.disconnect();
+  res.json({ ...result, account: await github.account({ fresh: true }) });
+});
+
+app.post('/api/git/clone', async (req, res) => {
+  const cfg = config.load();
+  const useAccount = !!req.body.useAccount;
+  try {
+    // Resolved here rather than inside the job so a signed-out account falls
+    // straight back to anonymous git instead of failing on a missing binary.
+    const who = useAccount ? await github.account() : null;
+    const linked = who && who.signedIn && who.source === 'linked';
+    const job = clone.start({
+      url: req.body.url,
+      name: req.body.name,
+      devRoot: req.body.devRoot || cfg.devRoot,
+      useAccount,
+      token: linked ? github.readToken() : null,
+      ghBin: who && who.signedIn && who.source === 'cli' ? github.ghPath() : null,
+    }, adoptClone);
+    res.json(clone.view(job));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+/** Where a clone would land, so the dialog can show it before anything runs. */
+app.get('/api/git/clone/preview', (req, res) => {
+  const cfg = config.load();
+  try {
+    const repo = clone.parseRepo(req.query.url);
+    const name = clone.safeFolderName(req.query.name || repo.name);
+    res.json({ url: repo.url, name, dir: path.join(cfg.devRoot, name) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/git/clone/job', (req, res) => {
+  const job = clone.getJob(req.query.jobId);
+  if (!job) return res.status(404).json({ error: 'Unknown job' });
+  res.json(clone.view(job));
+});
+
+app.post('/api/git/clone/cancel', (req, res) => {
+  res.json({ ok: clone.cancel(req.body.jobId) });
+});
+
 app.delete('/api/projects/:id', (req, res) => {
   const cfg = config.load();
   const project = cfg.projects.find((p) => p.id === req.params.id);
@@ -116,12 +250,8 @@ function claudeInfo() {
   let version = null;
   let binary = null;
   try {
-    const which = spawnSync('/bin/zsh', ['-lc', 'command -v claude'], { encoding: 'utf8' });
-    binary = (which.stdout || '').trim() || null;
-    if (binary) {
-      const v = spawnSync('/bin/zsh', ['-lc', 'claude --version'], { encoding: 'utf8' });
-      version = (v.stdout || '').trim() || null;
-    }
+    binary = which('claude');
+    if (binary) version = runCapture('claude', '--version');
   } catch (_) {}
   return {
     binary,
@@ -288,6 +418,39 @@ app.get('/api/file', (req, res) => {
   }
 });
 
+/** Show a file in Finder / File Explorer, with it selected. */
+function revealInFileManager(target) {
+  if (isWindows) {
+    // Explorer parses its own command line and wants /select,"path" as one raw
+    // token — Node's normal quoting wraps the whole argument instead, which
+    // Explorer answers by opening This PC. Hence verbatim arguments.
+    spawn('explorer.exe', [`/select,"${target}"`], {
+      detached: true, stdio: 'ignore', windowsVerbatimArguments: true,
+    }).unref();
+    return;
+  }
+  spawn('open', ['-R', target], { detached: true, stdio: 'ignore' }).unref();
+}
+
+/** Hand a URL to the user's default browser. */
+function openExternal(url) {
+  if (isWindows) {
+    // `start` needs the URL in quotes or cmd reads the & of a query string as a
+    // command separator, and cPanel URLs are full of them. Node's own quoting
+    // does not kick in for a URL (no spaces), so the quotes go on by hand and
+    // the arguments are passed verbatim. Normalising through URL first
+    // percent-encodes any quote that could close them again.
+    const safe = new URL(url).href;
+    // The empty pair is start's window-title argument; without it the quoted URL
+    // would be taken as the title and nothing would open.
+    spawn(process.env.ComSpec || 'cmd.exe', ['/c', 'start', '""', `"${safe}"`], {
+      detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true,
+    }).unref();
+    return;
+  }
+  spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+}
+
 app.post('/api/reveal', (req, res) => {
   const project = getProject(req.body.id);
   if (!project) return res.status(404).json({ error: 'Unknown project' });
@@ -297,14 +460,14 @@ app.post('/api/reveal', (req, res) => {
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
-  spawn('open', ['-R', target], { detached: true, stdio: 'ignore' }).unref();
+  revealInFileManager(target);
   res.json({ ok: true });
 });
 
 app.post('/api/open-external', (req, res) => {
   const url = String(req.body.url || '');
   if (!/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Only http(s) URLs' });
-  spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+  openExternal(url);
   res.json({ ok: true });
 });
 
@@ -853,16 +1016,16 @@ wss.on('connection', (ws, req) => {
       const taskId = kind.slice(4);
       const task = runTasks(project).find((t) => t.id === taskId);
       if (!task) throw new Error('Unknown task: ' + taskId);
-      return { file: defaultShell(), args: ['-lc', task.command], cwd: project.path, env };
+      return { ...commandShell(task.command), cwd: project.path, env };
     }
 
     if (kind === 'claude') {
       const { file, args } = buildClaudeCommand(launch || project.claude || {});
-      // Run through a login shell so nvm/asdf-managed `claude` and `npx` resolve.
-      const cmd = [file, ...args.map((a) => `'${String(a).replace(/'/g, "'\\''")}'`)].join(' ');
-      return { file: defaultShell(), args: ['-lc', cmd], cwd: project.path, env };
+      // Run through a shell so nvm/asdf/npm-managed `claude` and `npx` resolve.
+      const cmd = [file, ...args.map(quoteArg)].join(' ');
+      return { ...commandShell(cmd), cwd: project.path, env };
     }
-    return { file: defaultShell(), args: ['-l'], cwd: project.path, env };
+    return { ...interactiveShell(), cwd: project.path, env };
   };
 
   ws.on('message', (raw) => {

@@ -17,6 +17,18 @@
   --side-w-collapsed: 46px;
   --top-h: 34px;
   --bar-h: 34px;
+
+  /*
+   * Motion. The built-in CSS easings are too weak to read as intentional, so
+   * everything uses these three:
+   *   out    — anything entering or leaving. Starts fast, so it feels immediate.
+   *   in-out — something already on screen moving to a new place.
+   *   linear — constant motion (progress, marquees), which must not ease.
+   * There is deliberately no ease-in: it starts slow, right at the moment the
+   * user is looking.
+   */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
 }
 
 /* Neutral dark grey — no blue tint in the surfaces, calmer accent. */
@@ -228,7 +240,14 @@ button, input, select, textarea { font: inherit; color: inherit; }
   display: grid;
   grid-template-columns: var(--side-w) 1fr;
   height: 100vh;
-  transition: grid-template-columns .14s ease;
+  /*
+   * The sidebar snaps rather than slides, on purpose. Animating the grid track
+   * re-runs layout for the second column too, which means the editor iframe and
+   * the xterm canvas are resized on every frame of a purely cosmetic toggle —
+   * xterm's ResizeObserver turns that into a burst of PTY resize messages. It
+   * is also a control people hit constantly, and constant controls should not
+   * wait for an animation.
+   */
 }
 #app.collapsed { grid-template-columns: var(--side-w-collapsed) 1fr; }
 
@@ -287,6 +306,14 @@ button, input, select, textarea { font: inherit; color: inherit; }
   box-shadow: 0 12px 32px rgba(0,0,0,.5);
   padding: 4px;
   z-index: 60;
+  /* Grows from the button that opened it, not from its own middle, so the
+     menu reads as coming out of the trigger. */
+  transform-origin: top left;
+  animation: menu-in .16s var(--ease-out) both;
+}
+@keyframes menu-in {
+  from { opacity: 0; transform: translateY(-4px) scale(.96); }
+  to   { opacity: 1; transform: none; }
 }
 .menu-item {
   display: flex;
@@ -362,6 +389,34 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .project-item:hover { background: var(--panel); color: var(--text); }
 .project-item.active { background: var(--panel-2); color: var(--text); }
 .project-item.active .p-name { font-weight: 600; }
+
+/*
+ * A project that has just been added or cloned, so the eye can find it. The row
+ * itself only moves and fades; the accent ring is painted once on a pseudo
+ * element and faded out, rather than interpolating a box-shadow colour on the
+ * row every frame.
+ */
+.project-item.just-added {
+  position: relative;
+  animation: project-arrive .28s var(--ease-out) both;
+}
+.project-item.just-added::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--accent);
+  pointer-events: none;
+  animation: ring-fade 1.1s var(--ease-out) both;
+}
+@keyframes project-arrive {
+  from { opacity: 0; transform: translateX(-10px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes ring-fade {
+  0%, 45% { opacity: 1; }
+  100%    { opacity: 0; }
+}
 
 .p-initial {
   display: none;
@@ -950,6 +1005,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   align-items: center;
   justify-content: center;
   z-index: 50;
+  animation: backdrop-in .22s var(--ease-out) both;
 }
 #modal {
   width: min(560px, 90vw);
@@ -961,15 +1017,443 @@ button, input, select, textarea { font: inherit; color: inherit; }
   border-radius: 10px;
   box-shadow: 0 20px 60px rgba(0,0,0,.5);
   overflow: hidden;
+  animation: modal-in .22s var(--ease-out) both;
+}
+
+@keyframes backdrop-in {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+@keyframes modal-in {
+  from { opacity: 0; transform: translateY(10px) scale(.96); }
+  to   { opacity: 1; transform: none; }
+}
+
+/*
+ * Leaving is quicker than arriving. Opening is the user deciding and deserves
+ * the full curve; closing is the interface getting out of the way, and nobody
+ * wants to wait for that.
+ */
+#modal-backdrop.closing { animation: backdrop-out .14s var(--ease-out) both; }
+#modal-backdrop.closing #modal { animation: modal-out .14s var(--ease-out) both; }
+@keyframes backdrop-out {
+  from { opacity: 1; }
+  to   { opacity: 0; }
+}
+@keyframes modal-out {
+  from { opacity: 1; transform: none; }
+  to   { opacity: 0; transform: translateY(6px) scale(.98); }
 }
 #modal-title { padding: 12px 15px; font-weight: 600; border-bottom: 1px solid var(--line); }
 #modal-body { padding: 12px 15px; overflow-y: auto; }
 #modal-foot { padding: 10px 15px; border-top: 1px solid var(--line); display: flex; gap: 7px; justify-content: flex-end; }
 
-.scan-row { display: flex; align-items: center; gap: 9px; padding: 5px 4px; border-radius: 5px; }
+.scan-list { display: flex; flex-direction: column; }
+.scan-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 4px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+}
+/*
+ * Only the rows visible on first paint animate. Running this on every row of an
+ * unbounded list asks the compositor for a layer per row in a single frame,
+ * most of them below the scroll line where nobody sees the result.
+ */
+.scan-row:nth-child(-n+9) { animation: row-in .24s var(--ease-out) both; }
 .scan-row:hover { background: var(--panel-2); }
+.scan-row.picked { background: var(--panel-2); border-color: var(--accent); }
 .scan-row .sname { flex: 1; }
 .scan-row .spath { font-size: 10.5px; color: var(--dim); }
+
+@keyframes row-in {
+  /* Starts slightly small rather than from nothing — things do not appear at
+     zero size in the world, and the eye reads scale(0) as a glitch. */
+  from { opacity: 0; transform: translateY(6px) scale(.97); }
+  to   { opacity: 1; transform: none; }
+}
+
+/* ---------------------------------------------------------- add / clone dialog */
+
+.modal-tabs {
+  position: relative;
+  display: flex;
+  gap: 2px;
+  margin: -4px 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+.modal-tab {
+  appearance: none;
+  background: none;
+  border: 0;
+  padding: 7px 12px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color .16s ease;
+}
+.modal-tab:hover { color: var(--text); }
+.modal-tab.on { color: var(--text); }
+
+/* One bar that slides between the tabs, rather than a border per tab. */
+/*
+ * Width is expressed as scaleX off a 1px base, so position and size ride the
+ * same composited transform. Transitioning the real width would put half of a
+ * coordinated pair on the main thread, and the two halves drift under load.
+ * This is movement of something already on screen, so it eases in and out.
+ */
+.modal-tab-ink {
+  position: absolute;
+  left: 0;
+  bottom: -1px;
+  height: 2px;
+  width: 1px;
+  transform-origin: left center;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: transform .26s var(--ease-in-out);
+}
+
+.modal-panes { position: relative; }
+.modal-pane.from-right { animation: pane-right .24s var(--ease-out) both; }
+.modal-pane.from-left { animation: pane-left .24s var(--ease-out) both; }
+
+@keyframes pane-right {
+  from { opacity: 0; transform: translateX(14px); }
+  to   { opacity: 1; transform: none; }
+}
+@keyframes pane-left {
+  from { opacity: 0; transform: translateX(-14px); }
+  to   { opacity: 1; transform: none; }
+}
+
+.input-row { display: flex; gap: 7px; align-items: center; }
+.input-row input { flex: 1; }
+
+.browse-btn { white-space: nowrap; }
+.browse-btn.busy { opacity: .6; pointer-events: none; }
+
+/*
+ * A value that arrived from somewhere other than the keyboard — the OS folder
+ * picker, or a click in the repository list. The ring is drawn once on the
+ * field's wrapper and faded with opacity; an <input> cannot host a pseudo
+ * element, and interpolating its border colour would repaint it every frame.
+ */
+.flash-ring { position: relative; }
+.flash-ring::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 8px;
+  box-shadow: 0 0 0 2px var(--accent);
+  pointer-events: none;
+  animation: ring-fade .5s var(--ease-out) both;
+}
+
+.dest-line {
+  margin-top: 9px;
+  font-size: 11.5px;
+  color: var(--dim);
+  min-height: 16px;
+  word-break: break-all;
+  transition: color .16s ease;
+}
+.dest-line.ok { color: var(--muted); }
+.dest-line.bad { color: var(--bad); }
+
+.clone-progress { margin-top: 14px; animation: row-in .24s var(--ease-out) both; }
+.clone-head { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); margin-bottom: 6px; }
+.clone-pct { font-variant-numeric: tabular-nums; }
+
+.clone-track {
+  position: relative;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+/*
+ * The fill advances by scaleX off a full-width bar. Transitioning `width` would
+ * force layout inside a rounded, clipped track on every progress tick, and the
+ * ticks arrive continuously. `linear` because progress is constant motion —
+ * easing each update makes the bar lurch and stall instead of advancing.
+ */
+.clone-fill {
+  height: 100%;
+  width: 100%;
+  transform: scaleX(0.02);
+  transform-origin: left center;
+  background: var(--accent);
+  transition: transform .3s linear;
+}
+/*
+ * The sheen lives on the track, not the fill: a scaled parent would stretch it
+ * with the bar. It runs only while the clone does — an infinite animation left
+ * running behind a finished dialog is a compositor loop nobody is watching.
+ */
+.clone-track::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.32), transparent);
+  transform: translateX(-100%);
+  will-change: transform;
+  animation: sheen 1.25s linear infinite;
+}
+@keyframes sheen {
+  to { transform: translateX(100%); }
+}
+.clone-progress.failed .clone-fill { background: var(--bad); }
+.clone-progress.failed .clone-track::after,
+.clone-progress.done .clone-track::after { animation: none; opacity: 0; }
+
+.clone-check {
+  width: 34px;
+  height: 34px;
+  margin: 12px auto 0;
+  display: block;
+  fill: none;
+  stroke: var(--good);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+/* Both strokes draw themselves in, ring first. */
+.clone-check circle {
+  stroke-dasharray: 88;
+  stroke-dashoffset: 88;
+  animation: draw .28s var(--ease-out) forwards;
+}
+.clone-check path {
+  stroke-dasharray: 26;
+  stroke-dashoffset: 26;
+  animation: draw .22s var(--ease-out) .22s forwards;
+}
+@keyframes draw {
+  to { stroke-dashoffset: 0; }
+}
+
+.empty-actions { display: flex; gap: 8px; justify-content: center; }
+
+/* ---------------------------------------------------------- github account */
+
+.gh-account {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 9px 11px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-sink);
+  animation: row-in .24s var(--ease-out) both;
+}
+.gh-account.loading { color: var(--dim); font-size: 11.5px; }
+.gh-account.connecting { flex-direction: column; align-items: stretch; }
+
+.gh-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+  background: var(--dim);
+  flex: 0 0 auto;
+}
+/*
+ * A soft pulse, so a connected account reads as live rather than painted on.
+ * The ring is a pseudo element scaled and faded on the compositor: animating
+ * box-shadow spread instead would repaint the dot forever on an idle screen,
+ * and under the Glass theme that means re-blurring the panel behind it too.
+ */
+.gh-dot { position: relative; }
+.gh-dot.on { background: var(--good); }
+.gh-dot.on::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 55%, transparent);
+  animation: gh-pulse 2.4s linear infinite;
+}
+@keyframes gh-pulse {
+  0%   { opacity: .7; transform: scale(1); }
+  70%  { opacity: 0; transform: scale(1.9); }
+  100% { opacity: 0; transform: scale(1.9); }
+}
+
+.gh-who { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.gh-who strong { font-size: 12px; }
+.gh-source { font-size: 10.5px; color: var(--dim); }
+.gh-actions { display: flex; gap: 6px; }
+.gh-connect-head { font-size: 12px; font-weight: 600; }
+.gh-warn { font-size: 11px; color: var(--warn); width: 100%; }
+
+button.small { padding: 3px 9px; font-size: 11px; }
+
+.linkish {
+  align-self: flex-start;
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.linkish:hover { text-decoration: underline; }
+
+.gh-repos { margin-bottom: 12px; }
+.gh-repos-head { display: flex; gap: 7px; align-items: center; margin-bottom: 7px; }
+.gh-filter { flex: 1; }
+.gh-loading { font-size: 11.5px; color: var(--dim); padding: 6px 2px; }
+
+.gh-list {
+  max-height: 190px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.gh-repo {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 5px 7px;
+  cursor: pointer;
+  color: inherit;
+}
+/*
+ * Capped, and opt-in via .enter: an account with 200 repositories should not
+ * animate 200 rows at once, and filtering rebuilds the list on every keystroke —
+ * replaying the entrance there would make typing look like a strobe.
+ */
+.gh-repo.enter:nth-child(-n+9) { animation: row-in .22s var(--ease-out) both; }
+.gh-repo:hover { background: var(--panel-2); }
+.gh-repo.picked { background: var(--panel-2); border-color: var(--accent); }
+.gh-repo-main { display: flex; align-items: center; gap: 6px; }
+.gh-repo-name { font-size: 12px; font-weight: 600; }
+.gh-repo-desc {
+  font-size: 10.5px;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gh-tag {
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: .4px;
+  padding: 1px 5px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  color: var(--warn);
+}
+.gh-tag.muted { color: var(--dim); }
+.gh-tag.ok { color: var(--good); }
+
+/* ---------------------------------------------------------- team vault */
+
+.vault-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 14px; }
+
+.vault-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-sink);
+}
+.vault-row:nth-child(-n+9) { animation: row-in .24s var(--ease-out) both; }
+.vault-pick { margin-top: 3px; }
+.vault-main { flex: 1; min-width: 0; }
+.vault-name { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 600; }
+.vault-actions { display: flex; gap: 5px; flex-shrink: 0; }
+
+.vault-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--dim);
+  letter-spacing: .5px;
+  word-break: break-all;
+}
+/* A revealed secret is on screen — make that unmistakable rather than subtle. */
+.vault-value.shown { color: var(--warn); letter-spacing: 0; }
+
+.fingerprint {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: .6px;
+}
+.fingerprint.big { font-size: 14px; color: var(--text); margin: 3px 0; }
+
+.vault-form,
+.vault-share {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 12px;
+  margin-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.vault-form > button,
+.vault-share > button { align-self: flex-start; }
+.vault-form textarea,
+.bundle-out {
+  width: 100%;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10.5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: inherit;
+  outline: none;
+}
+.bundle-out { height: 90px; margin-top: 6px; }
+
+.lan-send { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 10px; }
+.lan-send label { width: 100%; }
+
+.peer-chooser { display: flex; flex-wrap: wrap; gap: 10px; }
+.peer-choice { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+
+.verify-form { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; width: 100%; margin-top: 7px; }
+.verify-form input { flex: 1; min-width: 160px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+button.danger { color: var(--bad); }
+button.danger:hover { border-color: var(--bad); }
+
+.danger-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.danger-zone > button { align-self: flex-start; }
+
+#btn-team {
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+}
+#btn-team:hover { color: var(--text); border-color: var(--accent); }
 
 /* ---------------------------------------------------------- command palette */
 
@@ -1104,3 +1588,55 @@ button, input, select, textarea { font: inherit; color: inherit; }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/*
+ * Pressable things take a small dip. It is the one piece of motion that is
+ * genuinely feedback rather than decoration — the click is acknowledged before
+ * the result of it can possibly arrive.
+ */
+button:active:not(:disabled),
+.tab:active,
+.subtab:active,
+.scan-row:active,
+.project-item:active { transform: scale(.97); }
+button, .tab, .subtab, .scan-row, .project-item { transition: transform .16s var(--ease-out); }
+
+/* Hover motion only where there is a real pointer — a tap fires a false hover. */
+@media (hover: hover) and (pointer: fine) {
+  .primary-btn:hover:not(:disabled) { transform: translateY(-1px); }
+}
+
+/*
+ * Reduced motion means less movement, not a dead interface. Position and scale
+ * changes go — they are the part that causes trouble — while opacity and colour
+ * stay, because those are what explain that something arrived or changed. The
+ * two ambient loops stop entirely; neither carries information.
+ */
+@media (prefers-reduced-motion: reduce) {
+  .project-item.just-added,
+  .modal-pane.from-left,
+  .modal-pane.from-right,
+  .scan-row:nth-child(-n+9),
+  .gh-repo:nth-child(-n+9),
+  .vault-row:nth-child(-n+9),
+  .gh-account,
+  .clone-progress { animation-name: fade-only; }
+
+  #modal,
+  .menu { animation-name: fade-only; }
+
+  .gh-dot.on::after,
+  .clone-track::after { animation: none; opacity: 0; }
+
+  .modal-tab-ink { transition-property: none; }
+
+  button:active:not(:disabled),
+  .tab:active,
+  .project-item:active,
+  .primary-btn:hover:not(:disabled) { transform: none; }
+}
+
+@keyframes fade-only {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}

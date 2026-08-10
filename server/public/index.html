@@ -37,6 +37,7 @@
 
     <footer class="side-foot">
       <span id="cs-status" class="pill" title="code-server">cs</span>
+      <button id="btn-team" class="pill" title="Team secrets">team</button>
       <a id="credit" href="https://h47.io" title="Made by h47.io — source of ideas">made by h47.io</a>
     </footer>
   </aside>
@@ -56,8 +57,11 @@
       <div id="split-divider" class="hidden"></div>
       <div id="empty-state" class="empty">
         <h1>No project selected</h1>
-        <p>Add your projects from the sidebar, then pick one.</p>
-        <button id="empty-add" class="primary-btn">Add projects</button>
+        <p>Add a folder you already have, or clone one from GitHub.</p>
+        <div class="empty-actions">
+          <button id="empty-add" class="primary-btn">Add projects</button>
+          <button id="empty-clone" class="ghost-btn">Clone from GitHub</button>
+        </div>
       </div>
 
       <div class="pane" data-pane="code"><div id="code-hosts" class="host-stack"></div></div>

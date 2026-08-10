@@ -5,8 +5,11 @@
   "main": "main.js",
   "scripts": {
     "server": "node server/index.js",
+    "test": "node --test test/*.test.js",
     "start": "electron .",
     "build:mac": "node scripts/build-mac.js",
+    "build:win": "node scripts/build-win.js",
+    "icon:win": "electron scripts/make-ico.js",
     "postinstall": "node scripts/fix-native.js"
   },
   "keywords": [],

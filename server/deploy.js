@@ -7,6 +7,7 @@ const { spawn } = require('child_process');
 const ftp = require('./ftp');
 const git = require('./git');
 const paths = require('./paths');
+const { commandShell } = require('./shell');
 
 /**
  * One "Deploy" button, three engines:
@@ -203,9 +204,11 @@ async function walkRemote(client, baseDir, job) {
 function runCommand(job, cwd, command, label) {
   return new Promise((resolve, reject) => {
     log(job, `$ ${command}`);
-    const child = spawn(process.env.SHELL || '/bin/zsh', ['-lc', command], {
+    const { file, args } = commandShell(command);
+    const child = spawn(file, args, {
       cwd,
       env: { ...process.env, CI: '1' },
+      windowsHide: true,
     });
     job.child = child;
     child.stdout.on('data', (d) => String(d).split('\n').filter(Boolean).forEach((l) => log(job, l)));

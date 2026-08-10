@@ -6,6 +6,8 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const paths = require('./paths');
+const shell = require('./shell');
+
 const MAX_TEXT = 256 * 1024;
 
 function fileFor(projectId) {
@@ -76,12 +78,21 @@ function counts(projectIds) {
 /* ------------------------------------------------------------ system clipboard */
 
 function readSystem() {
+  if (shell.isWindows) {
+    const res = shell.powershell('Get-Clipboard -Raw');
+    return res.status === 0 ? res.stdout.replace(/\r\n/g, '\n').replace(/\n$/, '') : '';
+  }
   const res = spawnSync('pbpaste', { encoding: 'utf8', maxBuffer: MAX_TEXT * 2 });
   if (res.status !== 0) return '';
   return res.stdout || '';
 }
 
 function writeSystem(text) {
+  if (shell.isWindows) {
+    // Via stdin rather than an argument, so the text survives quotes and newlines.
+    const res = shell.powershell('Set-Clipboard -Value ([Console]::In.ReadToEnd())', String(text));
+    return res.status === 0;
+  }
   const res = spawnSync('pbcopy', { input: String(text), encoding: 'utf8' });
   return res.status === 0;
 }
