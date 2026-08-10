@@ -754,6 +754,18 @@ app.post('/api/clips/copy', (req, res) => {
   res.json({ ok: true });
 });
 
+/**
+ * The system clipboard on its own, for terminal copy and paste.
+ *
+ * Separate from /api/clips, which reads the clipboard *and* saves a clip — the
+ * terminal wants neither the save nor the clip list. It exists because
+ * navigator.clipboard is not dependable inside a packaged Electron window,
+ * where a read can be refused outright with no way to ask.
+ */
+app.get('/api/clipboard', (req, res) => {
+  res.json({ text: clips.readSystem() || '' });
+});
+
 // ---------------------------------------------------------------- ftp
 
 app.post('/api/ftp/password', (req, res) => {

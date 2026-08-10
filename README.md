@@ -248,6 +248,18 @@ since Alt is already part of the modifier there.
 | `⌘K` | `Ctrl+Alt+K` | Command palette |
 | `⌘F` | `Ctrl+Alt+F` | Focus the project filter |
 
+In a terminal:
+
+| macOS | Windows | Action |
+| --- | --- | --- |
+| `⌘C` | `Ctrl+Shift+C` or `Ctrl+Insert` | Copy the selection |
+| `⌘V` | `Ctrl+Shift+V` or `Shift+Insert` | Paste |
+
+`Ctrl+C` is left alone — it is how you interrupt what is running, so it can
+never be copy. With nothing selected these do nothing rather than send a stray
+byte to the shell. `Ctrl+Insert` and `Shift+Insert` are there because Chromium
+also claims `Ctrl+Shift+C` for inspect-element and may take it first.
+
 ## Projects
 
 The `+` button opens **Add a project**, which has two tabs:

@@ -54,6 +54,43 @@ function hasMod(e) {
   return e.ctrlKey && e.altKey && !e.metaKey && !e.getModifierState('AltGraph');
 }
 
+/* --------------------------------------------------------------- clipboard */
+
+/**
+ * The system clipboard, preferring the browser API and falling back to the
+ * backend.
+ *
+ * The fallback is not belt-and-braces: inside a packaged Electron window a
+ * clipboard read is often refused outright, and there is no permission prompt
+ * to fall back on. The backend reads it through the OS instead — the same path
+ * the Clipboard tab already uses.
+ */
+async function clipboardWrite(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (_) {
+    try {
+      await api('/api/clips/copy', { method: 'POST', body: { text } });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+}
+
+async function clipboardRead() {
+  try {
+    const text = await navigator.clipboard.readText();
+    if (text) return text;
+  } catch (_) { /* fall through to the backend */ }
+  try {
+    return (await api('/api/clipboard')).text || '';
+  } catch (_) {
+    return '';
+  }
+}
+
 /* --------------------------------------------------------------- helpers */
 
 const $ = (sel) => document.querySelector(sel);
@@ -713,6 +750,69 @@ function ensureTerminal(project, kind, launch, restart) {
   const fit = new FitAddon.FitAddon();
   term.loadAddon(fit);
   try { term.loadAddon(new WebLinksAddon.WebLinksAddon()); } catch (_) {}
+
+  /*
+   * Copy and paste, which xterm does not bind for you.
+   *
+   * Ctrl+C cannot be copy in a terminal — it is how you interrupt what is
+   * running — so Windows and Linux use Ctrl+Shift+C/V, the same as Windows
+   * Terminal and GNOME Terminal. macOS keeps ⌘C/⌘V, since ⌘ is free there.
+   *
+   * Returning false tells xterm to leave the key alone, so nothing reaches the
+   * shell as input.
+   */
+  term.attachCustomKeyEventHandler((e) => {
+    if (e.type !== 'keydown') return true;
+
+    /*
+     * Ctrl+Insert / Shift+Insert as well, because Chromium claims Ctrl+Shift+C
+     * for inspect-element and can take it before the page ever sees it. The
+     * Insert pair is the older Windows terminal binding and nothing competes
+     * for it.
+     */
+    if (!IS_MAC && e.key === 'Insert' && (e.ctrlKey || e.shiftKey) && !e.altKey) {
+      if (e.ctrlKey) {
+        const selection = term.getSelection();
+        if (!selection) return false;
+        e.preventDefault();
+        clipboardWrite(selection).then((ok) => {
+          if (ok) term.clearSelection();
+          else toast('Could not reach the clipboard', true);
+        });
+        return false;
+      }
+      e.preventDefault();
+      clipboardRead().then((text) => { if (text) term.paste(text); });
+      return false;
+    }
+
+    const combo = IS_MAC ? (e.metaKey && !e.ctrlKey && !e.altKey) : (e.ctrlKey && e.shiftKey && !e.altKey);
+    if (!combo) return true;
+
+    const key = e.key.toLowerCase();
+    if (key === 'c') {
+      const selection = term.getSelection();
+      // With nothing selected, ⌘C has nothing to copy and Ctrl+Shift+C is not
+      // an interrupt — either way, do nothing rather than send a stray byte.
+      if (!selection) return false;
+      e.preventDefault();
+      clipboardWrite(selection).then((ok) => {
+        if (ok) term.clearSelection();
+        else toast('Could not reach the clipboard', true);
+      });
+      return false;
+    }
+    if (key === 'v') {
+      e.preventDefault();
+      // term.paste() rather than writing the bytes ourselves: it applies
+      // bracketed-paste mode, which is what stops an editor from treating a
+      // pasted newline as "run this".
+      clipboardRead().then((text) => { if (text) term.paste(text); });
+      return false;
+    }
+    return true;
+  });
+
   term.open(host);
   fit.fit();
 
