@@ -56,8 +56,12 @@ POSIX system, and installing it with npm on Windows fails with "Unsupported OS".
 Install it inside WSL instead:
 
 ```bash
-wsl -e bash -lc "curl -fsSL https://code-server.dev/install.sh | sh"
+wsl -e bash -lc "curl -fsSL https://code-server.dev/install.sh | sh -s -- --method standalone"
 ```
+
+`--method standalone` unpacks it into `~/.local` and needs no root. Without it
+the script reaches for the system package manager and stops at a sudo password
+prompt, which is not something Hangar can answer for you.
 
 Hangar then starts it through WSL on demand. This works because WSL2 forwards
 localhost, so a code-server bound to `127.0.0.1:7789` inside the distro is

@@ -44,8 +44,11 @@ function findInWsl() {
 }
 
 const INSTALL_HINT = shell.isWindows
+  // --method standalone unpacks into ~/.local and needs no root; the default
+  // path stops at a sudo password prompt nobody is there to answer.
   ? 'code-server has no Windows build. Install it inside WSL:  wsl -e bash -lc '
-    + '"curl -fsSL https://code-server.dev/install.sh | sh"  — Hangar will then start it for you.'
+    + '"curl -fsSL https://code-server.dev/install.sh | sh -s -- --method standalone"'
+    + '  — Hangar will then start it for you.'
   : 'code-server is not installed. Run:  brew install code-server';
 
 function portFree(port) {
