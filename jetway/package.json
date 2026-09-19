@@ -1,0 +1,21 @@
+{
+  "name": "jetway",
+  "version": "0.1.0",
+  "description": "Reseller middleware for proxy subscriptions: one upstream supply, many customers, many client formats.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server.js",
+    "seed": "node --disable-warning=ExperimentalWarning scripts/seed.js",
+    "make-admin": "node --disable-warning=ExperimentalWarning scripts/make-admin.js",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.js"
+  },
+  "license": "ISC",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "dependencies": {},
+  "optionalDependencies": {
+    "yaml": "^2.5.0"
+  }
+}

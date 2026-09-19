@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jetway</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header>
+  <h1 id="siteName">Jetway</h1>
+  <nav>
+    <span class="who" id="who"></span>
+    <a class="btn ghost hidden" id="adminLink" href="/admin.html">Admin</a>
+    <button class="ghost hidden" id="logout">Sign out</button>
+  </nav>
+</header>
+
+<main>
+  <!-- signed out -->
+  <section class="auth card" id="authCard">
+    <div class="tabs">
+      <button class="on" data-auth="login">Sign in</button>
+      <button data-auth="register">Create account</button>
+    </div>
+    <div class="row" style="flex-direction:column;align-items:stretch;gap:12px">
+      <div><label for="email">Email</label><input id="email" type="email" autocomplete="username"></div>
+      <div><label for="password">Password</label><input id="password" type="password" autocomplete="current-password"></div>
+      <button id="authGo">Sign in</button>
+    </div>
+  </section>
+
+  <!-- signed in -->
+  <div id="portal" class="hidden">
+    <section class="card">
+      <div class="spread">
+        <h2>Your subscription</h2>
+        <span class="pill" id="statusPill">—</span>
+      </div>
+      <p class="hint">Paste this link into your client, or use a one-tap button below. Keep it private — anyone with the link has your service.</p>
+      <div class="suburl">
+        <input id="subUrl" readonly>
+        <button id="copySub">Copy</button>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <a class="btn ghost" id="impRocket" href="#">Shadowrocket</a>
+        <a class="btn ghost" id="impClash" href="#">Clash</a>
+        <a class="btn ghost" id="impSing" href="#">sing-box</a>
+        <button class="ghost" id="resetToken" title="Invalidates the old link everywhere">Reset link</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Usage</h2>
+      <div class="spread" style="margin-top:10px">
+        <span class="mono" id="usedText">—</span>
+        <span class="mono" id="expiryText"></span>
+      </div>
+      <div class="bar" id="usageBar"><i style="width:0"></i></div>
+      <div class="grid" style="margin-top:14px">
+        <div class="stat"><b id="statPlan">—</b><span>Plan</span></div>
+        <div class="stat"><b id="statDevices">—</b><span>Devices seen / allowed</span></div>
+        <div class="stat"><b id="statNodes">—</b><span>Nodes available</span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Nodes</h2>
+      <p class="hint">What your plan reaches right now. A multiplier means traffic on that node counts more than once.</p>
+      <table><tbody id="nodeRows"></tbody></table>
+    </section>
+
+    <section class="card">
+      <h2>Plans</h2>
+      <p class="hint">Renewing before your expiry adds to it — you never lose the days you already paid for.</p>
+      <div class="grid" id="planGrid"></div>
+    </section>
+
+    <section class="card">
+      <h2>Orders</h2>
+      <table>
+        <thead><tr><th>Order</th><th>Plan</th><th class="num">Amount</th><th>Status</th><th>Placed</th></tr></thead>
+        <tbody id="orderRows"></tbody>
+      </table>
+    </section>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>

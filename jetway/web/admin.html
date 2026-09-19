@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Jetway admin</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header>
+  <h1 id="siteName">Admin</h1>
+  <nav>
+    <span class="who" id="who"></span>
+    <a class="btn ghost" href="/">Portal</a>
+  </nav>
+</header>
+
+<main>
+  <div id="denied" class="card hidden"><h2>Admins only</h2><p class="hint">Sign in with an admin account from the portal.</p></div>
+
+  <div id="panel" class="hidden">
+    <section class="card">
+      <h2>Last 30 days</h2>
+      <div class="grid" id="stats"></div>
+    </section>
+
+    <section class="card">
+      <div class="spread">
+        <h2>Supply</h2>
+        <button class="ghost" id="syncAll">Sync all</button>
+      </div>
+      <p class="hint">A wholesale subscription link, refreshed on a schedule. Nodes that vanish upstream are disabled, not deleted, so one bad fetch cannot empty your service.</p>
+      <table>
+        <thead><tr><th>Source</th><th>Group</th><th class="num">Rate</th><th class="num">Nodes</th><th>Last sync</th><th></th></tr></thead>
+        <tbody id="sourceRows"></tbody>
+      </table>
+      <div class="row" style="margin-top:14px;align-items:flex-end">
+        <div class="field"><label for="srcName">Name</label><input id="srcName" placeholder="Wholesale A"></div>
+        <div class="field" style="flex:2 1 320px"><label for="srcUrl">Subscription URL (leave blank to paste nodes)</label><input id="srcUrl" placeholder="https://upstream.example.com/api/v1/client/subscribe?token=…"></div>
+        <div class="field" style="flex:0 1 130px"><label for="srcGroup">Group</label><input id="srcGroup" value="default"></div>
+        <div class="field" style="flex:0 1 90px"><label for="srcRate">Rate</label><input id="srcRate" type="number" step="0.1" value="1"></div>
+        <button id="addSource">Add</button>
+      </div>
+      <div class="row" style="margin-top:14px;align-items:flex-end">
+        <div class="field" style="flex:1 1 100%">
+          <label for="pasteText">Paste a node list or Clash config into a source</label>
+          <textarea id="pasteText" placeholder="ss://…&#10;vmess://…&#10;or a whole clash config"></textarea>
+        </div>
+        <select id="pasteSource" style="flex:0 1 220px"></select>
+        <button id="importPaste">Import</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="spread"><h2>Nodes</h2><span class="hint" id="nodeCount"></span></div>
+      <table>
+        <thead><tr><th>Name</th><th>Type</th><th>Host</th><th>Group</th><th>Origin</th><th class="num">Rate</th><th class="num">Online</th><th></th></tr></thead>
+        <tbody id="nodeRows"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Customers</h2>
+      <div class="row" style="margin-bottom:12px">
+        <input id="accountSearch" placeholder="Search by email" style="flex:1 1 240px">
+      </div>
+      <table>
+        <thead><tr><th>Email</th><th>Status</th><th>Plan</th><th class="num">Used</th><th>Expires</th><th></th></tr></thead>
+        <tbody id="accountRows"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Orders</h2>
+      <table>
+        <thead><tr><th>Order</th><th>Customer</th><th>Plan</th><th class="num">Amount</th><th>Status</th><th></th></tr></thead>
+        <tbody id="orderRows"></tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>Plans</h2>
+      <table>
+        <thead><tr><th>Name</th><th>Period</th><th class="num">Price</th><th class="num">Quota</th><th class="num">Devices</th><th>Groups</th><th></th></tr></thead>
+        <tbody id="planRows"></tbody>
+      </table>
+      <div class="row" style="margin-top:14px;align-items:flex-end">
+        <div class="field"><label for="pName">Name</label><input id="pName" placeholder="Pro"></div>
+        <div class="field" style="flex:0 1 120px"><label for="pPrice">Price</label><input id="pPrice" type="number" step="0.01" value="7.99"></div>
+        <div class="field" style="flex:0 1 130px"><label for="pPeriod">Period</label>
+          <select id="pPeriod"><option>month</option><option>quarter</option><option>halfyear</option><option>year</option><option>once</option></select>
+        </div>
+        <div class="field" style="flex:0 1 120px"><label for="pQuota">Quota GB</label><input id="pQuota" type="number" value="500"></div>
+        <div class="field" style="flex:0 1 110px"><label for="pDevices">Devices</label><input id="pDevices" type="number" value="3"></div>
+        <div class="field" style="flex:0 1 160px"><label for="pGroups">Groups (csv)</label><input id="pGroups" value="default"></div>
+        <button id="addPlan">Save plan</button>
+      </div>
+    </section>
+  </div>
+</main>
+
+<div class="toast" id="toast"></div>
+<script src="/admin.js"></script>
+</body>
+</html>
