@@ -18,7 +18,11 @@ const isWindows = process.platform === 'win32';
 
 /** Absolute path to the user's shell, or a sane default. */
 function defaultShell() {
-  if (!isWindows) return process.env.SHELL || '/bin/zsh';
+  if (!isWindows) {
+    if (process.env.SHELL && fs.existsSync(process.env.SHELL)) return process.env.SHELL;
+    // macOS defaults to zsh; most Linux systems have only bash.
+    return ['/bin/zsh', '/bin/bash', '/bin/sh'].find((s) => fs.existsSync(s));
+  }
 
   const root = process.env.SystemRoot || 'C:\\Windows';
   const candidates = [
@@ -88,7 +92,8 @@ function which(name) {
       const first = (res.stdout || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
       return first && fs.existsSync(first) ? first : null;
     }
-    const res = spawnSync('/bin/zsh', ['-lc', `command -v ${name}`], { encoding: 'utf8' });
+    // The user's login shell (zsh on macOS, usually bash on Linux), so profile PATH edits count.
+    const res = spawnSync(defaultShell(), ['-lc', `command -v ${name}`], { encoding: 'utf8' });
     const found = (res.stdout || '').trim();
     return found && fs.existsSync(found) ? found : null;
   } catch (_) {

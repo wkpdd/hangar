@@ -32,7 +32,7 @@ function findNode() {
 
   const which = isWindows
     ? spawnSync('where', ['node'], { encoding: 'utf8', windowsHide: true })
-    : spawnSync('/bin/zsh', ['-lc', 'command -v node'], { encoding: 'utf8' });
+    : spawnSync(['/bin/zsh', '/bin/bash', '/bin/sh'].find((s) => fs.existsSync(s)), ['-lc', 'command -v node'], { encoding: 'utf8' });
   const found = (which.stdout || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean);
   return found && fs.existsSync(found) ? found : null;
 }

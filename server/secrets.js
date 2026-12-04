@@ -7,11 +7,13 @@
  * Windows — DPAPI, via PowerShell's SecureString conversions. The ciphertext is
  *   bound to the logged-in Windows account, so another user on the same machine
  *   cannot read it, and it is written under ~/.hangar/secrets/.
+ * Linux  — the desktop keyring (KWallet or GNOME Keyring) through the Secret
+ *   Service API, via `secret-tool` (package libsecret-tools).
  *
  * Note: on macOS `security` takes the password as an argv value, so it is
  * briefly visible to `ps` on this machine. That is the same exposure as the
  * `security` CLI itself and acceptable for a local single-user tool. The
- * Windows path passes secrets on stdin instead.
+ * Windows and Linux paths pass secrets on stdin instead.
  */
 
 const fs = require('fs');
@@ -56,6 +58,38 @@ function keychainRead(serviceName, account) {
 
 function keychainDelete(serviceName, account) {
   spawnSync('security', ['delete-generic-password', '-a', account, '-s', serviceName], { encoding: 'utf8' });
+}
+
+/* ------------------------------------------------------------ Linux Secret Service */
+
+const isLinux = process.platform === 'linux';
+
+function secretToolArgs(serviceName, account) {
+  return ['application', 'hangar', 'service', serviceName, 'account', account];
+}
+
+function secretToolSet(serviceName, account, password) {
+  const res = spawnSync('secret-tool', [
+    'store', '--label', `Hangar: ${serviceName} (${account})`,
+    ...secretToolArgs(serviceName, account),
+  ], { input: password, encoding: 'utf8' });
+  if (res.error && res.error.code === 'ENOENT') {
+    return { ok: false, error: 'secret-tool is missing: install the libsecret-tools package' };
+  }
+  if (res.status !== 0) {
+    return { ok: false, error: (res.stderr || 'Could not save to the keyring').trim() };
+  }
+  return { ok: true };
+}
+
+function secretToolRead(serviceName, account) {
+  const res = spawnSync('secret-tool', ['lookup', ...secretToolArgs(serviceName, account)], { encoding: 'utf8' });
+  if (res.status !== 0) return null;
+  return res.stdout || '';
+}
+
+function secretToolDelete(serviceName, account) {
+  spawnSync('secret-tool', ['clear', ...secretToolArgs(serviceName, account)], { encoding: 'utf8' });
 }
 
 /* ------------------------------------------------------------ Windows DPAPI */
@@ -117,18 +151,19 @@ function dpapiDelete(serviceName, account) {
  */
 function setSecret(serviceName, account, value) {
   if (!account) return { ok: false, error: 'An account name is required' };
-  return shell.isWindows
-    ? dpapiSet(serviceName, account, value)
-    : keychainSet(serviceName, account, value);
+  if (shell.isWindows) return dpapiSet(serviceName, account, value);
+  if (isLinux) return secretToolSet(serviceName, account, value);
+  return keychainSet(serviceName, account, value);
 }
 
 function getSecret(serviceName, account) {
-  const read = shell.isWindows ? dpapiRead : keychainRead;
+  const read = shell.isWindows ? dpapiRead : isLinux ? secretToolRead : keychainRead;
   return read(serviceName, account);
 }
 
 function deleteSecret(serviceName, account) {
   if (shell.isWindows) dpapiDelete(serviceName, account);
+  else if (isLinux) secretToolDelete(serviceName, account);
   else keychainDelete(serviceName, account);
   return { ok: true };
 }
