@@ -45,7 +45,13 @@ npm run server      # backend only, use any browser
 npm start           # Electron shell (spawns the backend for you)
 npm run build:mac   # rebuild Hangar.app into dist/
 npm run build:win   # rebuild Hangar.exe into dist/, plus a zip
+npm run build:installer  # build:win, then dist/installer/Hangar-Setup-<version>.exe
 ```
+
+The installer installs per user (no admin prompt) into
+`%LOCALAPPDATA%\Programs\Hangar`, adds Start menu and desktop shortcuts, and
+registers an uninstaller under Apps & features. It is unsigned, so SmartScreen
+asks once: **More info → Run anyway**.
 
 Requires Node.js, plus code-server for the Editor tab. Build each platform on
 that platform: the packaged app ships the backend's `node_modules`, and
@@ -85,9 +91,16 @@ reload. Extensions, themes and settings live in `~/.hangar/code-server`.
 
 **Claude** — a Claude Code session in the project directory. Choose the model
 (Opus / Sonnet / Haiku / account default) and the CLI version (the installed
-`claude`, `npx @latest`, or a pinned version like `2.1.100`) before pressing
+`claude`, `npx @latest`, or a pinned version like `2.1.100`) and the permission mode before pressing
 Start. "Continue last session" adds `--continue`. Your choice is remembered per
 project.
+
+Every permission mode is also a command in the palette — **Claude: Start with
+plan mode**, **…accept edits**, **…auto mode**, **…don’t ask**, **…bypass (no
+prompts at all)** and **…default permissions** — each one runs
+`claude --permission-mode <mode>` in the project's Claude terminal. A running
+session is restarted only after you confirm (tick "continue" to resume the
+conversation), and bypass mode asks first every time.
 
 **Run** — every command the project declares, in one place: `package.json`
 scripts, `php artisan serve`, `docker compose up`, plus your own commands added
@@ -101,12 +114,78 @@ and push. Pushing a branch with no upstream sets one automatically.
 
 **Deploy** *(optional — enable in Settings)* — one button, whatever the project
 needs underneath: an incremental
-**FTP/SFTP sync** for shared hosting, `git push`, or a custom command — with an
+**FTP/SFTP sync** for shared hosting, a **cpod** pod on a cPanel Node.js app
+(see Pods), `git push`, or a custom command — with an
 optional build step first. FTP deploys upload only files that changed since the
 last deploy (tracked in a local manifest, so unreliable server timestamps don't
 matter), always skip `.git`, `node_modules` and `.env`, and can optionally
 delete remote files you've removed locally. **Dry run** shows exactly what would
 change before anything is sent, and every deploy is logged in a history strip.
+
+**Pods** — run the project as a Node app on your cPanel hosting, next to as
+many other apps as the account's memory allows, using
+[cpod](cpod/README.md) (in `cpod/` of this repo, zero dependencies). Link the
+project to the cpod server once — paste its URL and admin token; or press
+**Download cpod.zip**, upload the zip in cPanel's File Manager and **Extract** it
+(no FTP or API token needed — the token inside is already saved in Hangar); or
+press **Install cpod on this account** to upload it over the project's FTP/SFTP
+connection — then:
+
+- edit the project's `pod.json` (name, entry, paths, hosts, memory, when to
+  sleep) in a form;
+- **Deploy** packs the project (never `node_modules`, `.git` or `.env`), streams
+  it to the server and shows the install and start log live; a release that
+  fails to start is rolled back on the server automatically;
+- see every pod on that account with its state, memory, uptime and release, and
+  Start / Sleep / Restart / Stop / Rollback / Delete it;
+- read each pod's logs and set its secrets (write-only: values never come back).
+
+The admin token is kept in the OS credential store (Keychain / DPAPI), keyed by
+server, so projects on the same cPanel account share one. **Use as this
+project's Deploy target** makes the Deploy tab and the command palette ship
+here too. Creating the Node.js app itself is a one-time step in cPanel's
+**Setup Node.js App** screen (startup file `app.js`); the tab walks you through
+it.
+
+**Hosting** — manage the project's cPanel account without opening cPanel.
+Connect it once with a **cPanel API token** (cPanel » Security » Manage API
+Tokens — never your password; the token goes to the OS credential store).
+**No API tokens on your hosting?** Use **Connect through cpod** instead: cpod
+runs as your cPanel user, so it calls cPanel's own command-line API (`uapi`) on
+the server for Hangar — everything below works the same, authorised by cpod's
+admin token. If the
+server's certificate on :2083 is self-signed, Hangar shows its SHA-256
+fingerprint and, once you trust it, accepts only that exact certificate.
+
+- **Overview** — disk, bandwidth, subdomain and database usage against the
+  plan's limits; the domains and databases this project uses (★); cpod status.
+- **Domains** — add subdomains and addon domains, remove them, see each one's
+  SSL expiry and where its traffic goes (files, cpod, another Node app), run
+  AutoSSL, and **Route to cpod** / **Unroute**: Hangar copies the Passenger
+  lines from cpod's own domain into the domain's `.htaccess`, inside a marked
+  block, so the same cpod answers there and hands the request to the pod that
+  lists the domain. Existing rules in the file are kept.
+- **Databases** — create a MySQL database with its user and a generated
+  24-character password (kept in your keychain), delete it (typing its name to
+  confirm, optionally dropping its now-unused user), reset or save a user's
+  password, copy the credentials / `DATABASE_URL` / `.env` lines, and **send
+  them to a pod** as secrets (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`,
+  `DB_PASSWORD`, `DATABASE_URL`).
+- **Inside a database** — tables with rows, size and engine, server version,
+  uptime and connection limits; browse any table page by page with sorting and
+  its structure and indexes; run SQL (anything that is not a read asks first).
+  This runs through cpod on the server, next to MySQL, so Remote MySQL never has
+  to be opened.
+- **New site** — one form: a new subdomain (or addon domain, or an existing
+  one), a database, and the app. Hangar first checks every name and that cpod
+  answers — nothing changes if something is taken — then creates the domain,
+  routes it to cpod, adds it to `pod.json`, creates the database, deploys the
+  pod, gives it the database settings and asks AutoSSL for a certificate,
+  showing each step live.
+
+cpod can also be installed from here (**Install cpod through cPanel**): the
+files go up through cPanel's file manager, so no FTP account is needed. Domains
+on cPanel 138+ use the current UAPI; older servers fall back to cPanel API 2.
 
 **Files** — browse and preview files; double-click reveals in Finder.
 
@@ -163,6 +242,8 @@ carry FTP:
 | `package.json` scripts, `artisan`, a compose file | Run |
 | a cPanel URL in Settings | cPanel |
 | an FTP host in Settings | FTP |
+| a linked cpod server, a `pod.json`, or a Node project with a cPanel URL | Pods |
+| a cPanel URL in Settings, or a connected cPanel account | Hosting |
 
 Editor, Terminal, Claude, Files, Todo and Settings are always there. Detection
 is only a default — **Settings → Tabs for this project** forces any optional tab
@@ -328,6 +409,13 @@ teammate can decrypt is gone if their computer is owned. No transport
 cryptography fixes that.
 
     npm test    # the crypto and vault tests, including the adversarial ones
+
+The Hosting tab's tests run against a stand-in cPanel API (`test/helpers/mock-cpanel.js`)
+and a real local cpod. Point them at a MySQL or MariaDB you can throw away
+(root password in `HANGAR_TEST_MYSQL_ROOT`, default `rootpw`) to include the
+database steps:
+
+    HANGAR_TEST_MYSQL=127.0.0.1:3306 node --test test/hosting.test.js
 
 ## Motion
 

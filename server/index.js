@@ -22,6 +22,8 @@ const profiles = require('./profiles');
 const capabilities = require('./capabilities');
 const git = require('./git');
 const deploy = require('./deploy');
+const cpod = require('./cpod');
+const hosting = require('./hosting');
 const secrets = require('./secrets');
 const ftp = require('./ftp');
 
@@ -276,9 +278,10 @@ function claudeInfo() {
     permissionModes: [
       { id: 'default', label: 'Permissions: default' },
       { id: 'acceptEdits', label: 'Permissions: accept edits' },
-      { id: 'auto', label: 'Permissions: auto' },
+      { id: 'auto', label: 'Permissions: auto mode' },
       { id: 'plan', label: 'Permissions: plan mode' },
       { id: 'dontAsk', label: 'Permissions: don’t ask' },
+      { id: 'bypassPermissions', label: 'Permissions: bypass (no prompts at all)' },
     ],
     versions: [
       { id: 'installed', label: version ? `Installed — ${version}` : 'Installed' },
@@ -579,6 +582,7 @@ app.post('/api/deploy/run', (req, res) => {
   const job = deploy.start(project, {
     dryRun: !!req.body.dryRun,
     deleteExtra: !!req.body.deleteExtra,
+    engine: req.body.engine === 'cpod' ? 'cpod' : undefined,
   });
   res.json({ jobId: job.id });
 });
@@ -595,6 +599,7 @@ app.get('/api/deploy/job', (req, res) => {
     error: job.error,
     log: job.log.slice(-400),
     files: job.files.slice(0, 800),
+    result: job.result || null,
     startedAt: job.startedAt,
     finishedAt: job.finishedAt,
   });
@@ -609,6 +614,194 @@ app.get('/api/deploy/history', (req, res) => {
   const project = getProject(req.query.id);
   if (!project) return res.status(404).json({ error: 'Unknown project' });
   res.json({ items: deploy.readHistory(project.id), defaultExcludes: deploy.DEFAULT_EXCLUDES });
+});
+
+// ---------------------------------------------------------------- cpod (pods on cPanel)
+
+/** Every cpod route answers errors as { error } with a message meant for a person. */
+function cpodRoute(handler) {
+  return async (req, res) => {
+    const project = getProject(req.params.id);
+    if (!project) return res.status(404).json({ error: 'Unknown project' });
+    try {
+      res.json(await handler(project, req));
+    } catch (err) {
+      res.status(err.status && err.status < 500 ? err.status : 400).json({ error: err.message, logTail: err.logTail });
+    }
+  };
+}
+
+function saveCpodLink(project, server) {
+  const cfg = config.load();
+  const idx = cfg.projects.findIndex((p) => p.id === project.id);
+  if (idx === -1) throw new Error('Unknown project');
+  cfg.projects[idx] = config.normalizeProject({ ...cfg.projects[idx], cpod: { ...cfg.projects[idx].cpod, server } }, cfg.projects[idx]);
+  config.save(cfg);
+  return cfg.projects[idx];
+}
+
+app.get('/api/cpod/:id', cpodRoute((project) => {
+  const { server, dir } = cpod.link(project);
+  return {
+    server,
+    dir,
+    admin: server ? cpod.adminBase(server) : '',
+    origin: server ? cpod.publicOrigin(server) : '',
+    connected: !!cpod.tokenFor(server),
+    manifest: cpod.readManifest(project),
+    ftp: !!(project.ftp && project.ftp.host),
+    deployType: (project.deploy && project.deploy.type) || '',
+  };
+}));
+
+app.post('/api/cpod/:id/connect', cpodRoute(async (project, req) => {
+  const { server, status } = await cpod.connect(project, req.body.server, req.body.token);
+  const saved = saveCpodLink(project, server);
+  return { project: saved, status };
+}));
+
+app.post('/api/cpod/:id/disconnect', cpodRoute((project, req) => {
+  if (req.body.forgetToken) cpod.forget(project.cpod && project.cpod.server);
+  return { project: saveCpodLink(project, '') };
+}));
+
+app.post('/api/cpod/:id/install', cpodRoute(async (project, req) => {
+  const result = await cpod.install(project, { server: req.body.server, remoteDir: req.body.remoteDir });
+  return { ...result, project: saveCpodLink(project, result.server) };
+}));
+
+/** Build cpod.zip (with a fresh token) for cPanel's File Manager, and show it. */
+app.post('/api/cpod/:id/package', cpodRoute((project, req) => {
+  const out = cpod.writePackage(req.body.server, req.body.dir);
+  revealInFileManager(out.file);
+  return { ...out, project: saveCpodLink(project, out.server) };
+}));
+
+app.post('/api/cpod/:id/manifest', cpodRoute((project, req) => cpod.writeManifest(project, req.body.fields || {})));
+
+/** Passthrough to the server's admin API, limited to an allowlist in cpod.js. */
+app.post('/api/cpod/:id/call', cpodRoute((project, req) => cpod.call(project, req.body.method, req.body.path, req.body.body)));
+
+/** Make "cPanel Node app (cpod)" the project's deploy engine. */
+app.post('/api/cpod/:id/use-for-deploy', cpodRoute((project) => {
+  const cfg = config.load();
+  const idx = cfg.projects.findIndex((p) => p.id === project.id);
+  cfg.projects[idx] = config.normalizeProject({ ...cfg.projects[idx], deploy: { ...cfg.projects[idx].deploy, type: 'cpod' } }, cfg.projects[idx]);
+  config.save(cfg);
+  return { project: cfg.projects[idx] };
+}));
+
+// ---------------------------------------------------------------- hosting (cPanel account via API token)
+
+function saveHosting(projectId, next) {
+  const cfg = config.load();
+  const idx = cfg.projects.findIndex((p) => p.id === projectId);
+  if (idx === -1) throw new Error('Unknown project');
+  cfg.projects[idx] = config.normalizeProject({ ...cfg.projects[idx], hosting: next }, cfg.projects[idx]);
+  config.save(cfg);
+  return cfg.projects[idx];
+}
+
+/** Errors carry what the UI needs to offer a fix: a certificate to trust, a password to save, a conflict. */
+function hostingRoute(handler) {
+  return async (req, res) => {
+    const project = getProject(req.params.id);
+    if (!project) return res.status(404).json({ error: 'Unknown project' });
+    try {
+      res.json(await handler(project, req.body || {}, req));
+    } catch (err) {
+      res.status(err.status === 401 ? 401 : 400).json({
+        error: err.message,
+        cert: err.cert || undefined,
+        certChanged: err.certChanged || undefined,
+        needsPassword: err.needsPassword || undefined,
+        conflict: err.conflict || undefined,
+      });
+    }
+  };
+}
+
+/** Results that change project.hosting are saved here and the updated project returned. */
+function withHosting(project, result) {
+  if (!result || !result.hosting) return result;
+  const { hosting: next, ...rest } = result;
+  return { ...rest, project: saveHosting(project.id, next) };
+}
+
+app.get('/api/hosting/:id', hostingRoute((project) => hosting.status(project)));
+
+app.post('/api/hosting/:id/connect', hostingRoute(async (project, b) => {
+  const out = b.via === 'cpod' ? await hosting.connectViaCpod(project) : await hosting.connect(project, b);
+  const prev = project.hosting || {};
+  const saved = saveHosting(project.id, { ...prev, via: out.via || 'token', url: out.url, user: out.user, pin: out.pin || '' });
+  return { info: out.info, project: saved, status: hosting.status(saved) };
+}));
+
+app.post('/api/hosting/:id/disconnect', hostingRoute((project, b) => {
+  if (b.forgetToken) hosting.forget(project);
+  const saved = saveHosting(project.id, { ...(project.hosting || {}), via: 'token', url: '', user: '', pin: '' });
+  return { project: saved, status: hosting.status(saved) };
+}));
+
+app.post('/api/hosting/:id/overview', hostingRoute((project, b) => hosting.overview(project, { fresh: !!b.fresh })));
+
+app.post('/api/hosting/:id/domains/create', hostingRoute(async (project, b) => {
+  const out = await hosting.createDomain(project, b);
+  const next = hosting.link(project, (h) => { if (b.mine !== false) h.domains.push(out.domain); });
+  return withHosting(project, { ...out, hosting: next });
+}));
+app.post('/api/hosting/:id/domains/delete', hostingRoute(async (project, b) => {
+  const out = await hosting.deleteDomain(project, b);
+  return withHosting(project, { ...out, hosting: hosting.link(project, (h) => { h.domains = h.domains.filter((d) => d !== out.removed); }) });
+}));
+app.post('/api/hosting/:id/domains/mine', hostingRoute((project, b) => withHosting(project, {
+  ok: true,
+  hosting: hosting.link(project, (h) => {
+    h.domains = h.domains.filter((d) => d !== b.domain);
+    if (b.mine) h.domains.push(b.domain);
+  }),
+})));
+app.post('/api/hosting/:id/domains/link', hostingRoute((project, b) => hosting.linkDomain(project, b)));
+app.post('/api/hosting/:id/domains/routes', hostingRoute((project) => hosting.domainRoutes(project)));
+app.post('/api/hosting/:id/domains/unlink', hostingRoute((project, b) => hosting.unlinkDomain(project, b)));
+app.post('/api/hosting/:id/autossl', hostingRoute((project) => hosting.autossl(project)));
+
+app.post('/api/hosting/:id/db/create', hostingRoute(async (project, b) => withHosting(project, await hosting.createDatabase(project, b))));
+app.post('/api/hosting/:id/db/delete', hostingRoute(async (project, b) => withHosting(project, await hosting.deleteDatabase(project, b))));
+app.post('/api/hosting/:id/db/mine', hostingRoute((project, b) => withHosting(project, {
+  ok: true,
+  hosting: hosting.link(project, (h) => {
+    h.databases = h.databases.filter((d) => d.name !== b.name);
+    if (b.mine) h.databases.push({ name: b.name, user: b.user || '' });
+  }),
+})));
+app.post('/api/hosting/:id/db/reset-password', hostingRoute((project, b) => hosting.resetPassword(project, b)));
+app.post('/api/hosting/:id/db/save-password', hostingRoute((project, b) => hosting.savePassword(project, b)));
+app.post('/api/hosting/:id/db/credentials', hostingRoute(async (project, b) => {
+  const c = await hosting.credentials(project, b);
+  return { ...c, env: hosting.envFor(c, b.prefix || 'DB_') };
+}));
+app.post('/api/hosting/:id/db/push', hostingRoute((project, b) => hosting.pushToPod(project, b)));
+app.post('/api/hosting/:id/db/stats', hostingRoute((project, b) => hosting.dbStats(project, b)));
+app.post('/api/hosting/:id/db/table', hostingRoute((project, b) => hosting.dbTable(project, b)));
+app.post('/api/hosting/:id/db/query', hostingRoute((project, b) => hosting.dbQuery(project, b)));
+
+app.post('/api/hosting/:id/install-cpod', hostingRoute(async (project, b) => {
+  const out = await hosting.installCpod(project, b);
+  const saved = saveCpodLink(project, out.server);
+  return { ...out, project: saved };
+}));
+
+app.post('/api/hosting/:id/new-site', hostingRoute((project, b) => hosting.newSite(project, b, {
+  saveHosting: (next) => saveHosting(project.id, next),
+  deployPod: (job, p, log) => cpod.deploy(job, p, log),
+  writeManifest: (p, fields) => cpod.writeManifest(p, fields),
+})));
+
+app.get('/api/hosting/:id/job/:jobId', (req, res) => {
+  const j = hosting.getJob(req.params.jobId);
+  if (!j) return res.status(404).json({ error: 'That job is gone' });
+  res.json(j);
 });
 
 // ---------------------------------------------------------------- run tasks

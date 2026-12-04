@@ -108,7 +108,12 @@ async function api(path, opts) {
     body: opts && opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.data = data;
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -240,6 +245,8 @@ const ICONS = {
   todo: 'm3 7 2.5 2.5L10 5M3 17l2.5 2.5L10 15M13 8h8M13 18h8',
   cpanel: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M3.5 12h17M12 3c2.6 2.8 2.6 15.2 0 18M12 3c-2.6 2.8-2.6 15.2 0 18',
   ftp: 'M7 20V5m0 0L3.5 8.5M7 5l3.5 3.5M17 4v15m0 0 3.5-3.5M17 19l-3.5-3.5',
+  pods: 'M12 2.8 20 7.2v9.6l-8 4.4-8-4.4V7.2zM4 7.2l8 4.5 8-4.5M12 11.7v9.5',
+  hosting: 'M4 4.5h16v6H4zM4 13.5h16v6H4zM7.5 7.5h.01M7.5 16.5h.01M11 7.5h5M11 16.5h5',
   settings: 'M12 15.2a3.2 3.2 0 1 0 0-6.4 3.2 3.2 0 0 0 0 6.4M19.3 12c0-.5-.06-1-.16-1.46l2-1.55-2-3.46-2.36.95a7.4 7.4 0 0 0-2.53-1.46L13.9 2.5h-4l-.35 2.52a7.4 7.4 0 0 0-2.53 1.46L4.66 5.53l-2 3.46 2 1.55a7.6 7.6 0 0 0 0 2.92l-2 1.55 2 3.46 2.36-.95a7.4 7.4 0 0 0 2.53 1.46l.35 2.52h4l.35-2.52a7.4 7.4 0 0 0 2.53-1.46l2.36.95 2-3.46-2-1.55c.1-.47.16-.96.16-1.46Z',
 };
 
@@ -254,6 +261,9 @@ const TABS = [
   { id: 'todo', label: 'Todo' },
   { id: 'cpanel', label: 'cPanel' },
   { id: 'ftp', label: 'FTP' },
+  // After FTP on purpose: ⌘1…⌘9 address TABS by position, so new tabs go last.
+  { id: 'pods', label: 'Pods' },
+  { id: 'hosting', label: 'Hosting' },
   { id: 'settings', label: 'Settings' },
 ];
 
@@ -315,7 +325,9 @@ const state = {
   git: { status: null, selected: null, staged: false },
   run: { tasks: [], activeId: null },
   deploy: { jobId: null, timer: null },
+  pods: { info: null, status: null, projectId: null, selected: null, timer: null, jobId: null, justInstalled: null },
   cpanel: { activeIndex: 0 },
+  hosting: { projectId: null, view: 'overview', data: null, status: null, db: null, dbTab: 'tables', table: null, offset: 0, order: null, dir: 'asc', sql: '', jobId: null },
   ftp: { localRel: '.', remoteRel: '.', localSel: new Set(), remoteSel: new Set(), localItems: [], remoteItems: [], busy: false },
 };
 
@@ -615,6 +627,8 @@ function activateTab(tab) {
   if (tab === 'run') loadRunTasks();
   if (tab === 'git') loadGitStatus();
   if (tab === 'deploy') showDeploy(p);
+  if (tab === 'pods') showPods(p);
+  if (tab === 'hosting') showHosting(p);
   if (tab === 'files') loadFiles(state.files.rel);
   if (tab === 'todo') loadTodos();
   if (tab === 'cpanel') showCpanel(p);
@@ -867,13 +881,49 @@ function fillClaudeSelectors() {
   const modelSel = $('#claude-model');
   const verSel = $('#claude-version');
   const effortSel = $('#claude-effort');
-  if (modelSel.options.length && verSel.options.length && effortSel.options.length) return;
+  const permSel = $('#claude-perm');
+  if (modelSel.options.length && verSel.options.length && effortSel.options.length && permSel.options.length) return;
   modelSel.innerHTML = '';
   verSel.innerHTML = '';
   effortSel.innerHTML = '';
+  permSel.innerHTML = '';
   for (const m of state.claude.models || []) modelSel.appendChild(new Option(m.label, m.id));
   for (const v of state.claude.versions || []) verSel.appendChild(new Option(v.label, v.id));
   for (const e of state.claude.efforts || []) effortSel.appendChild(new Option(e.label, e.id));
+  for (const m of state.claude.permissionModes || []) permSel.appendChild(new Option(m.label, m.id));
+}
+
+/** "Permissions: plan mode" → "plan mode", for messages and the running badge. */
+function permissionLabel(mode) {
+  const m = (state.claude.permissionModes || []).find((x) => x.id === mode);
+  return m ? m.label.replace(/^Permissions:\s*/, '') : mode;
+}
+
+/**
+ * Start Claude in this project's terminal with a given permission mode. The
+ * mode becomes the project's default, like every other launcher choice. A live
+ * session is restarted — after asking, since that ends the conversation.
+ */
+async function startClaudeWithMode(mode) {
+  const p = activeProject();
+  if (!p) return;
+  const label = permissionLabel(mode);
+  if (mode === 'bypassPermissions' && !confirm(
+    `Start Claude with permissions bypassed in ${p.name}?\n\n`
+    + 'Claude will run every command and edit any file without asking first. '
+    + 'Only do this in a project you trust, ideally one under version control.'
+  )) return;
+  const entry = state.terms.get(termKey(p.id, 'claude'));
+  const live = (entry && !entry.exited) || (!entry && sessionLive(p.id, 'claude'));
+  if (live && !confirm(
+    `Restart Claude in ${label}?\n\nThe running session ends. Tick "continue" in the Claude bar to pick the conversation back up.`
+  )) return;
+  showTab('claude');
+  fillClaudeSelectors();
+  p.claude = { ...(p.claude || {}), permissionMode: mode };
+  $('#claude-perm').value = mode;
+  await startClaude(true);
+  toast(`Claude started in ${label}`);
 }
 
 function loadClaudePrefs() {
@@ -884,6 +934,7 @@ function loadClaudePrefs() {
   $('#claude-model-custom').value = c.customModel || '';
   $('#claude-model-custom').classList.toggle('hidden', $('#claude-model').value !== 'custom');
   $('#claude-effort').value = c.effort || 'default';
+  $('#claude-perm').value = c.permissionMode || 'default';
   $('#claude-version').value = c.version || 'installed';
   $('#claude-custom').value = c.customVersion || '';
   $('#claude-custom').classList.toggle('hidden', $('#claude-version').value !== 'custom');
@@ -930,7 +981,8 @@ function syncClaudeBar() {
   badge.classList.toggle('hidden', !running);
   if (running) {
     const c = p.claude || {};
-    badge.textContent = `running · ${c.model || 'default'}${c.version && c.version !== 'installed' ? ' · ' + c.version : ''}`;
+    const mode = c.permissionMode && c.permissionMode !== 'default' ? ' · ' + permissionLabel(c.permissionMode) : '';
+    badge.textContent = `running · ${c.model || 'default'}${c.version && c.version !== 'installed' ? ' · ' + c.version : ''}${mode}`;
     badge.className = 'pill ok';
   }
   $('#claude-start').textContent = running ? 'Focus' : 'Start';
@@ -946,8 +998,8 @@ function currentLaunch() {
     version: $('#claude-version').value,
     customVersion: $('#claude-custom').value.trim(),
     resume: $('#claude-resume').checked,
+    permissionMode: $('#claude-perm').value || (p && p.claude && p.claude.permissionMode) || 'default',
     // Set in Settings; carried through so the launcher bar doesn't drop them.
-    permissionMode: (p && p.claude && p.claude.permissionMode) || 'default',
     extraArgs: (p && p.claude && p.claude.extraArgs) || '',
   };
 }
@@ -1279,6 +1331,13 @@ function deployTargetLabel(p) {
     const src = d.sourceDir && d.sourceDir !== '.' ? d.sourceDir : './';
     return { text: `${src} → ${f.protocol}://${f.host}${d.remoteDir && d.remoteDir !== '.' ? '/' + d.remoteDir.replace(/^\//, '') : ''}` };
   }
+  if (type === 'cpod') {
+    const server = p.cpod && p.cpod.server;
+    if (!server) return { text: 'cpod: link a server in the Pods tab', bad: true };
+    let host = server;
+    try { host = new URL(server).host; } catch (_) {}
+    return { text: `pod → ${host}` + (d.buildCommand ? ` (after ${d.buildCommand})` : '') };
+  }
   if (type === 'git') return { text: 'git push' + (d.buildCommand ? ` (after ${d.buildCommand})` : '') };
   if (type === 'command') return { text: d.command || 'no command set', bad: !d.command };
   return { text: 'Not configured — set a target in Settings', bad: true };
@@ -1371,7 +1430,9 @@ async function pollDeploy() {
     loadDeployHistory();
     toast(job.dryRun
       ? `Dry run: ${job.stats.upload} to send, ${job.stats.skip} unchanged`
-      : job.status === 'done' ? `Deployed — ${job.stats.done} file(s)` : `Deploy ${job.status}${job.error ? ': ' + job.error : ''}`,
+      : job.status === 'done'
+        ? (job.result && job.result.urls && job.result.urls[0] ? `Deployed — ${job.result.urls[0]}` : `Deployed — ${job.stats.done} file(s)`)
+        : `Deploy ${job.status}${job.error ? ': ' + job.error : ''}`,
       job.status === 'failed');
   }
 }
@@ -1409,6 +1470,756 @@ function renderDeployJob(job) {
     logBox.appendChild(el('div', cls, line));
   }
   logBox.scrollTop = logBox.scrollHeight;
+}
+
+/* --------------------------------------------------------------- pods (cpod on cPanel) */
+
+/*
+ * The Pods tab links a project to cpod running on a cPanel account: one
+ * "Setup Node.js App" slot hosting many Node apps. From here the project is
+ * deployed as a pod and every pod on that account can be managed.
+ */
+
+function podsShown() {
+  return state.slotA === 'pods' || (state.split && state.slotB === 'pods');
+}
+
+function podsApiBase() {
+  const p = activeProject();
+  return `/api/cpod/${encodeURIComponent(p.id)}`;
+}
+
+function podsCall(method, path, body) {
+  return api(`${podsApiBase()}/call`, { method: 'POST', body: { method, path, body } });
+}
+
+function replaceProject(updated) {
+  if (!updated) return;
+  const idx = state.projects.findIndex((x) => x.id === updated.id);
+  if (idx !== -1) state.projects[idx] = updated;
+}
+
+function podManifestName(info) {
+  const m = info && info.manifest;
+  if (!m) return '';
+  return (m.manifest && m.manifest.name) || (m.raw && m.raw.name) || '';
+}
+
+/** "/blog" → https://host/blog/, "a.com" → https://a.com/, "a.com/x" → https://a.com/x/ */
+function podRouteUrl(route, origin) {
+  const proto = origin && origin.startsWith('https') ? 'https:' : 'http:';
+  if (route.startsWith('/')) return origin ? origin + (route === '/' ? '/' : route + '/') : null;
+  if (route.startsWith('*.')) return null;
+  return `${proto}//${route.replace(/\/+$/, '')}/`;
+}
+
+function openUrl(url) {
+  if (url) api('/api/open-external', { method: 'POST', body: { url } }).catch((e) => toast(e.message, true));
+}
+
+async function showPods(project) {
+  clearTimeout(state.pods.timer);
+  const body = $('#pods-body');
+  let info;
+  try {
+    info = await api(`/api/cpod/${encodeURIComponent(project.id)}`);
+  } catch (err) {
+    body.innerHTML = '';
+    body.appendChild(el('div', 'pods-card', err.message));
+    return;
+  }
+  const current = activeProject();
+  if (!current || current.id !== project.id) return;
+  if (state.pods.projectId !== project.id) state.pods.selected = null;
+  state.pods.info = info;
+  state.pods.projectId = project.id;
+
+  const linked = !!(info.server && info.connected);
+  const pill = $('#pods-server');
+  let host = '';
+  try { host = info.origin ? new URL(info.origin).host : ''; } catch (_) {}
+  pill.textContent = host || 'not linked';
+  pill.className = 'pill ' + (linked ? 'ok' : info.server ? 'bad' : '');
+  pill.title = info.server ? info.admin : 'This project is not linked to a cpod server';
+  $('#pods-meta').textContent = '';
+  for (const id of ['#pods-refresh', '#pods-dashboard', '#pods-deploy']) $(id).classList.toggle('hidden', !linked);
+  syncPodsDeployButton();
+
+  if (!linked) return renderPodsSetup(project, info);
+  renderPodsLinked(project, info);
+  await refreshPods();
+}
+
+function syncPodsDeployButton() {
+  const info = state.pods.info;
+  const ok = !!(info && info.manifest && info.manifest.valid);
+  const btn = $('#pods-deploy');
+  btn.disabled = !ok || !!state.pods.jobId;
+  btn.title = ok ? 'Pack this project and deploy it as a pod' : 'Create a valid pod.json first';
+}
+
+/* --- not linked yet ------------------------------------------------------- */
+
+function installSteps(remoteDir, server) {
+  let host = 'your domain';
+  try { host = new URL(server).host; } catch (_) {}
+  const ol = el('ol', 'pods-steps');
+  const step = (parts) => {
+    const li = el('li');
+    for (const part of parts) li.appendChild(typeof part === 'string' ? document.createTextNode(part) : part);
+    ol.appendChild(li);
+  };
+  step(['In cPanel open ', el('b', null, 'Setup Node.js App'), ' → ', el('b', null, 'Create Application'), '.']);
+  step(['Node.js version ', el('b', null, '20 or newer'), ', application mode ', el('b', null, 'Production'), '.']);
+  step(['Application root ', el('code', null, remoteDir || 'cpod'), ', application URL ', el('code', null, host), ' (its root, not a sub-path), startup file ', el('code', null, 'app.js'), '.']);
+  step([el('b', null, 'Create'), ' it. There is nothing to npm-install — cpod has no dependencies. If it was already running, ', el('b', null, 'Restart'), ' it so it picks up the new token.']);
+  step(['Come back here and press ', el('b', null, 'Test connection'), '.']);
+  return ol;
+}
+
+function renderPodsSetup(project, info) {
+  const body = $('#pods-body');
+  body.innerHTML = '';
+
+  const intro = el('div', 'pods-card');
+  intro.appendChild(el('div', 'card-head')).appendChild(el('h3', null, 'Run this app on your cPanel hosting'));
+  intro.appendChild(el('p', null,
+    'cpod turns one cPanel "Setup Node.js App" slot into a home for many Node apps. Each app becomes a pod with its own route, '
+    + 'data folder, secrets and logs; idle pods sleep and wake on the next request. Link this project once, then deploy and manage it from here.'));
+  body.appendChild(intro);
+
+  const grid = el('div', 'pods-setup');
+
+  // Connect to a cpod that is already running.
+  const conn = el('div', 'pods-card');
+  conn.appendChild(el('div', 'card-head')).appendChild(el('h3', null, 'Connect an existing cpod'));
+  conn.appendChild(el('p', null, 'cpod is already running on the account? Enter its URL and admin token (the contents of var/token on the server, or CPOD_TOKEN).'));
+  const urlF = field('Server URL', 'url', info.server, 'https://apps.example.com');
+  const tokF = field('Admin token', 'password', '', info.server ? 'leave empty to reuse the saved token' : 'paste the token');
+  conn.append(urlF, tokF);
+  const connActs = el('div', 'actions');
+  const connBtn = el('button', 'primary-btn', 'Test connection');
+  connBtn.onclick = async () => {
+    connBtn.disabled = true;
+    connBtn.textContent = 'Connecting…';
+    try {
+      const res = await api(`${podsApiBase()}/connect`, {
+        method: 'POST',
+        body: { server: urlF.querySelector('input').value, token: tokF.querySelector('input').value },
+      });
+      replaceProject(res.project);
+      toast(`Connected — cpod ${res.status.version}, ${res.status.pods.length} pod(s)`);
+      await refreshState();
+      renderTabBar();
+      renderPanes();
+      showPods(activeProject());
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      connBtn.disabled = false;
+      connBtn.textContent = 'Test connection';
+    }
+  };
+  connActs.appendChild(connBtn);
+  conn.appendChild(connActs);
+  grid.appendChild(conn);
+
+  // A zip to upload in cPanel's File Manager — needs neither FTP nor an API token.
+  const pkg = el('div', 'pods-card');
+  pkg.appendChild(el('div', 'card-head')).appendChild(el('h3', null, 'Upload a package (no FTP, no API token)'));
+  pkg.appendChild(el('p', null, 'Hangar makes cpod.zip with a fresh admin token inside and keeps a copy of the token, so connecting afterwards is one click.'));
+  const pUrl = field('Address the Node app will answer on', 'url', info.server, 'https://apps.example.com');
+  const pDir = field('Folder in your home', 'text', 'cpod', 'cpod');
+  pkg.append(pUrl, pDir);
+  const pActs = el('div', 'actions');
+  const pBtn = el('button', 'primary-btn', 'Download cpod.zip');
+  const pDone = el('div', 'hidden');
+  pBtn.onclick = async () => {
+    const server = pUrl.querySelector('input').value.trim();
+    if (!server) return toast('Enter the address the app will answer on', true);
+    if (info.connected && info.server === server.replace(/\/+$/, '')
+      && !confirm('A new package has a new admin token. The cpod already running there keeps its old one until you extract this package over it and restart the app. Continue?')) return;
+    pBtn.disabled = true;
+    try {
+      const res = await api(`${podsApiBase()}/package`, { method: 'POST', body: { server, dir: pDir.querySelector('input').value } });
+      replaceProject(res.project);
+      pDone.classList.remove('hidden');
+      pDone.innerHTML = '';
+      pDone.appendChild(el('p', 'hint', `Saved ${res.file} (${humanSize(res.size)}) — it is selected in ${FILE_MANAGER}.`));
+      const ol = el('ol', 'pods-steps');
+      const step = (parts) => {
+        const li = el('li');
+        for (const part of parts) li.appendChild(typeof part === 'string' ? document.createTextNode(part) : part);
+        ol.appendChild(li);
+      };
+      step(['cPanel » ', el('b', null, 'File Manager'), ': open your home folder, ', el('b', null, 'Upload'), ' the zip, then right-click it » ', el('b', null, 'Extract'), '.']);
+      step(['cPanel » ', el('b', null, 'Setup Node.js App'), ' » Create: Node ', el('b', null, '20+'), ', root ', el('code', null, res.dir), ', URL ', el('code', null, new URL(res.server).host), ', startup file ', el('code', null, 'app.js'), '.']);
+      step(['Press ', el('b', null, 'Test connection'), ' below — the token is already saved.']);
+      pDone.appendChild(ol);
+      const test = el('button', 'primary-btn', 'Test connection');
+      test.onclick = async () => {
+        test.disabled = true;
+        try {
+          const r = await api(`${podsApiBase()}/connect`, { method: 'POST', body: { server: res.server } });
+          replaceProject(r.project);
+          toast(`Connected — cpod ${r.status.version}, ${r.status.pods.length} pod(s)`);
+          await refreshState();
+          renderTabBar();
+          renderPanes();
+          showPods(activeProject());
+        } catch (err) {
+          toast(`${err.message} — is the Node.js app created and started?`, true);
+        } finally {
+          test.disabled = false;
+        }
+      };
+      pDone.appendChild(el('div', 'actions')).appendChild(test);
+      toast('cpod.zip is ready');
+    } catch (err) {
+      toast(err.message, true);
+    } finally {
+      pBtn.disabled = false;
+    }
+  };
+  pActs.appendChild(pBtn);
+  pkg.appendChild(pActs);
+  pkg.appendChild(pDone);
+  grid.appendChild(pkg);
+
+  // Install it over the project's FTP connection.
+  const inst = el('div', 'pods-card');
+  inst.appendChild(el('div', 'card-head')).appendChild(el('h3', null, 'Install cpod on this account'));
+  if (!info.ftp) {
+    inst.appendChild(el('p', null, 'Hangar uploads cpod with this project\'s FTP / SFTP connection. Add one in Settings first (host, user, password).'));
+    const go = el('button', 'ghost-btn', 'Open Settings');
+    go.onclick = () => showTab('settings');
+    inst.appendChild(el('div', 'actions')).appendChild(go);
+  } else {
+    inst.appendChild(el('p', null, 'Uploads cpod (about 100 KB, no dependencies) with a fresh admin token, and links this project to it.'));
+    const sUrl = field('Public URL the Node app will answer on', 'url', info.server, 'https://apps.example.com');
+    const dirF = field('Folder on the server (from the FTP root)', 'text', 'cpod', 'cpod');
+    inst.append(sUrl, dirF);
+    const instActs = el('div', 'actions');
+    const instBtn = el('button', 'primary-btn', 'Upload cpod');
+    instBtn.onclick = async () => {
+      const server = sUrl.querySelector('input').value.trim();
+      const remoteDir = dirF.querySelector('input').value.trim() || 'cpod';
+      if (!server) return toast('Enter the URL the app will answer on', true);
+      if (!confirm(`Upload cpod to "${remoteDir}" over FTP and generate a new admin token?\n\nAn existing cpod in that folder is overwritten (its pods and data in var/ are kept).`)) return;
+      instBtn.disabled = true;
+      instBtn.textContent = 'Uploading…';
+      try {
+        const res = await api(`${podsApiBase()}/install`, { method: 'POST', body: { server, remoteDir } });
+        replaceProject(res.project);
+        toast(`Uploaded ${res.files} files — now create the app in cPanel`);
+        state.pods.justInstalled = { server: res.server, remoteDir: res.remoteDir };
+        await refreshState();
+        renderTabBar();
+        renderPanes();
+        showPods(activeProject());
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        instBtn.disabled = false;
+        instBtn.textContent = 'Upload cpod';
+      }
+    };
+    instActs.appendChild(instBtn);
+    inst.appendChild(instActs);
+    inst.appendChild(el('p', 'hint', 'Then, in cPanel:'));
+    inst.appendChild(installSteps(dirF.querySelector('input').value, info.server));
+  }
+  grid.appendChild(inst);
+  body.appendChild(grid);
+}
+
+/* --- linked ----------------------------------------------------------------- */
+
+function renderPodsLinked(project, info) {
+  const body = $('#pods-body');
+  body.innerHTML = '';
+
+  const offline = el('div', 'pods-card hidden');
+  offline.id = 'pods-offline';
+  body.appendChild(offline);
+
+  body.appendChild(renderPodManifestCard(project, info));
+
+  const dep = el('div', 'pods-card' + (state.pods.jobId ? '' : ' hidden'));
+  dep.id = 'pods-deploy-card';
+  const depHead = dep.appendChild(el('div', 'card-head'));
+  depHead.appendChild(el('h3', null, 'Deploy'));
+  depHead.appendChild(el('span', 'spacer'));
+  const depPill = el('span', 'pill', '');
+  depPill.id = 'pods-deploy-status';
+  depHead.appendChild(depPill);
+  const depLog = el('pre', 'pods-logs pods-deploylog');
+  depLog.id = 'pods-deploy-log';
+  dep.appendChild(depLog);
+  const urls = el('div', 'pods-urls');
+  urls.id = 'pods-deploy-urls';
+  dep.appendChild(urls);
+  body.appendChild(dep);
+
+  const list = el('div', 'pods-card');
+  const listHead = list.appendChild(el('div', 'card-head'));
+  listHead.appendChild(el('h3', null, 'Pods on this server'));
+  const table = el('table', 'pods-table');
+  table.id = 'pods-table';
+  list.appendChild(table);
+  body.appendChild(list);
+
+  const detail = el('div', 'pods-card hidden');
+  detail.id = 'pods-detail-card';
+  const grid = detail.appendChild(el('div', 'pods-detail'));
+  const left = grid.appendChild(el('div'));
+  const lh = left.appendChild(el('div', 'card-head'));
+  const lt = el('h3', null, 'Logs');
+  lt.id = 'pods-logs-title';
+  lh.appendChild(lt);
+  lh.appendChild(el('span', 'spacer'));
+  const closeBtn = el('button', 'ghost-btn', 'Close');
+  closeBtn.onclick = () => {
+    state.pods.selected = null;
+    detail.classList.add('hidden');
+    refreshPods();
+  };
+  lh.appendChild(closeBtn);
+  const logs = el('pre', 'pods-logs');
+  logs.id = 'pods-logs';
+  left.appendChild(logs);
+  const right = grid.appendChild(el('div'));
+  right.appendChild(el('div', 'card-head')).appendChild(el('h3', null, 'Secrets'));
+  const sec = el('div');
+  sec.id = 'pods-secrets';
+  right.appendChild(sec);
+  body.appendChild(detail);
+
+  const foot = el('div', 'actions');
+  foot.appendChild(el('span', 'hint', `Linked to ${info.admin} · the admin token is kept in your OS credential store.`));
+  const unlink = el('button', 'ghost-btn', 'Unlink');
+  unlink.onclick = async () => {
+    if (!confirm(`Unlink ${project.name} from ${info.admin}?\n\nNothing on the server changes; the pod keeps running.`)) return;
+    try {
+      const res = await api(`${podsApiBase()}/disconnect`, { method: 'POST', body: {} });
+      replaceProject(res.project);
+      await refreshState();
+      showPods(activeProject());
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  foot.appendChild(unlink);
+  body.appendChild(foot);
+
+  if (state.pods.selected) selectPod(state.pods.selected);
+}
+
+const IDLE_CHOICES = [
+  [0, 'Always on'],
+  [300, 'Sleep after 5 min idle'],
+  [600, 'Sleep after 10 min idle'],
+  [1800, 'Sleep after 30 min idle'],
+  [3600, 'Sleep after 1 h idle'],
+  [86400, 'Sleep after 1 day idle'],
+];
+
+function renderPodManifestCard(project, info) {
+  const card = el('div', 'pods-card');
+  card.id = 'pods-manifest-card';
+  const m = info.manifest || {};
+  const head = card.appendChild(el('div', 'card-head'));
+  head.appendChild(el('h3', null, 'This project as a pod'));
+  head.appendChild(el('span', 'spacer'));
+  head.appendChild(el('span', 'pill ' + (m.valid ? 'ok' : m.exists ? 'bad' : ''), m.exists ? (m.valid ? 'pod.json' : 'pod.json has errors') : 'no pod.json'));
+
+  if (m.exists && !m.raw) {
+    card.appendChild(el('p', null, m.error || 'pod.json could not be read.'));
+    card.appendChild(el('p', 'hint', 'Fix it in the Editor tab, then come back.'));
+    return card;
+  }
+
+  const src = m.exists ? m.raw : m.suggested || {};
+  const routes = src.routes || {};
+  card.appendChild(el('p', null, m.exists
+    ? 'How cpod runs this app. Saved to pod.json in the project, so it travels with the code.'
+    : 'No pod.json yet. It tells cpod how to run this app — its name, entry file, where it answers and how much memory it may use.'));
+  if (m.exists && !m.valid) card.appendChild(el('p', null, '⚠ ' + m.error)).style.color = 'var(--bad)';
+
+  const form = el('div', 'pods-form');
+  const nameF = field('Pod name', 'text', src.name || '', 'my-app');
+  const entryF = field('Entry file', 'text', src.entry || 'server.js', 'server.js');
+  const pathsF = field('Paths (any host, comma separated)', 'text', (routes.paths || []).join(', '), '/my-app');
+  const hostsF = field('Hosts (whole domain, comma separated)', 'text', (routes.hosts || []).join(', '), 'app.example.com');
+  const memF = field('Memory limit (MB)', 'number', src.memory || 128, '128');
+
+  const idleF = el('div', 'field');
+  idleF.appendChild(el('label', null, 'When idle'));
+  const idleSel = document.createElement('select');
+  const idle = src.idleTimeout === undefined ? 600 : Number(src.idleTimeout);
+  for (const [v, label] of IDLE_CHOICES) idleSel.appendChild(new Option(label, String(v)));
+  if (!IDLE_CHOICES.some(([v]) => v === idle)) idleSel.appendChild(new Option(`Sleep after ${idle}s idle`, String(idle)));
+  idleSel.value = String(idle);
+  idleF.appendChild(idleSel);
+
+  const listenF = el('div', 'field');
+  listenF.appendChild(el('label', null, 'Listen on'));
+  const listenSel = document.createElement('select');
+  listenSel.appendChild(new Option('A private port (PORT is a number)', 'port'));
+  listenSel.appendChild(new Option('A socket (PORT is a socket path)', 'socket'));
+  listenSel.value = src.listen === 'socket' ? 'socket' : 'port';
+  listenF.appendChild(listenSel);
+
+  pathsF.classList.add('wide');
+  hostsF.classList.add('wide');
+  form.append(nameF, entryF, pathsF, hostsF, memF, idleF, listenF);
+  card.appendChild(form);
+
+  const acts = el('div', 'actions');
+  const save = el('button', 'primary-btn', m.exists ? 'Save pod.json' : 'Create pod.json');
+  save.onclick = async () => {
+    try {
+      const res = await api(`${podsApiBase()}/manifest`, {
+        method: 'POST',
+        body: {
+          fields: {
+            name: nameF.querySelector('input').value,
+            entry: entryF.querySelector('input').value,
+            paths: pathsF.querySelector('input').value,
+            hosts: hostsF.querySelector('input').value,
+            memory: memF.querySelector('input').value,
+            idleTimeout: idleSel.value,
+            listen: listenSel.value,
+          },
+        },
+      });
+      state.pods.info.manifest = res;
+      card.replaceWith(renderPodManifestCard(project, state.pods.info));
+      syncPodsDeployButton();
+      toast(m.exists ? 'pod.json saved' : 'pod.json created');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  acts.appendChild(save);
+
+  if (info.deployType !== 'cpod') {
+    const use = el('button', 'ghost-btn', 'Use as this project\'s Deploy target');
+    use.title = 'The Deploy tab and the command palette will then deploy here too';
+    use.onclick = async () => {
+      try {
+        const res = await api(`${podsApiBase()}/use-for-deploy`, { method: 'POST', body: {} });
+        replaceProject(res.project);
+        state.pods.info.deployType = 'cpod';
+        use.remove();
+        await refreshState();
+        renderTabBar();
+        renderPanes();
+        toast('The Deploy tab now ships this project to cpod');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    acts.appendChild(use);
+  }
+  card.appendChild(acts);
+  card.appendChild(el('p', 'hint',
+    'The app must listen on process.env.PORT (a number, or a socket path in socket mode). Files that must survive deploys go in process.env.DATA_DIR. '
+    + 'node_modules is never uploaded — dependencies from package.json are installed on the server once and shared. Add a .cpodignore to skip more files.'));
+  return card;
+}
+
+async function refreshPods() {
+  const p = activeProject();
+  if (!p || state.pods.projectId !== p.id) return;
+  clearTimeout(state.pods.timer);
+  const offline = $('#pods-offline');
+  if (!offline) return;
+
+  let status;
+  try {
+    status = await podsCall('GET', '/api/status');
+    offline.classList.add('hidden');
+  } catch (err) {
+    const info = state.pods.info || {};
+    offline.innerHTML = '';
+    offline.classList.remove('hidden');
+    offline.appendChild(el('div', 'card-head')).appendChild(el('h3', null, 'Can\'t reach cpod'));
+    offline.appendChild(el('p', null, err.message)).style.color = 'var(--bad)';
+    const fresh = state.pods.justInstalled;
+    offline.appendChild(el('p', null, fresh
+      ? 'cpod was uploaded. Finish the setup in cPanel:'
+      : 'If the Node.js app is not created or not started yet, in cPanel:'));
+    offline.appendChild(installSteps(fresh ? fresh.remoteDir : 'cpod', info.server));
+    const acts = offline.appendChild(el('div', 'actions'));
+    const retry = el('button', 'primary-btn', 'Test connection');
+    retry.onclick = () => refreshPods();
+    acts.appendChild(retry);
+    $('#pods-meta').textContent = '';
+    renderPodsTable([]);
+    if (podsShown()) state.pods.timer = setTimeout(() => { if (podsShown() && !document.hidden) refreshPods(); }, 10000);
+    return;
+  }
+
+  state.pods.justInstalled = null;
+  state.pods.status = status;
+  $('#pods-meta').textContent = `cpod ${status.version} · Node ${status.node} · ${status.budget.usedMb}/${status.budget.mb} MB awake · sandbox ${status.sandbox ? status.sandboxMode : 'off'}`;
+  renderPodsTable(status.pods);
+  if (state.pods.selected) loadPodLogs();
+
+  state.pods.timer = setTimeout(() => {
+    if (podsShown() && !document.hidden) refreshPods();
+  }, 3000);
+}
+
+function fmtUptime(s) {
+  if (!s) return '—';
+  if (s < 120) return `${s}s`;
+  if (s < 7200) return `${Math.round(s / 60)}m`;
+  if (s < 172800) return `${Math.round(s / 3600)}h`;
+  return `${Math.round(s / 86400)}d`;
+}
+
+function renderPodsTable(pods) {
+  const table = $('#pods-table');
+  if (!table) return;
+  const info = state.pods.info || {};
+  const mine = podManifestName(info);
+  table.innerHTML = '';
+  if (!pods.length) {
+    const tr = table.appendChild(el('tr'));
+    const td = tr.appendChild(el('td', null, state.pods.status ? 'No pods on this server yet — deploy this project to create the first one.' : ''));
+    td.colSpan = 6;
+    td.style.color = 'var(--dim)';
+    td.style.borderTop = '0';
+    return;
+  }
+  const head = table.appendChild(el('tr'));
+  for (const h of ['Pod', 'Routes', 'Memory', 'Uptime', 'Release', '']) head.appendChild(el('th', null, h));
+
+  for (const pod of pods) {
+    const tr = el('tr', (pod.name === mine ? 'mine' : '') + (pod.name === state.pods.selected ? ' sel' : ''));
+    tr.dataset.name = pod.name;
+    const nameTd = tr.appendChild(el('td'));
+    const nm = nameTd.appendChild(el('div', 'pname'));
+    nm.appendChild(el('span', 'pod-dot ' + pod.state));
+    nm.appendChild(document.createTextNode(pod.name + (pod.name === mine ? '  · this project' : '')));
+    const st = `${pod.state}${pod.restartIn != null ? ` · retry in ${pod.restartIn}s` : ''}${pod.crashes ? ` · ${pod.crashes} crash${pod.crashes === 1 ? '' : 'es'}` : ''}${pod.idleTimeout === 0 ? ' · always on' : ''}`;
+    nameTd.appendChild(el('div', 'pstate', st));
+    if (pod.lastError) {
+      const e = nameTd.appendChild(el('div', 'perr', pod.lastError));
+      e.title = pod.lastError;
+    }
+
+    const rTd = tr.appendChild(el('td'));
+    const r = pod.routes || { hosts: [], paths: [] };
+    for (const route of [...r.hosts, ...r.paths]) {
+      const url = podRouteUrl(route, info.origin);
+      const b = rTd.appendChild(el('button', 'pod-route', route));
+      b.title = url ? `Open ${url}` : route;
+      if (url) b.onclick = () => openUrl(url);
+    }
+    if (r.default) rTd.appendChild(el('span', 'pod-route', '(default)'));
+
+    tr.appendChild(el('td', 'mono', `${pod.rssMb != null ? pod.rssMb : '—'} / ${pod.memory} MB`));
+    tr.appendChild(el('td', 'mono', fmtUptime(pod.uptime)));
+    tr.appendChild(el('td', 'mono', pod.release || '—'));
+
+    const aTd = tr.appendChild(el('td'));
+    const acts = aTd.appendChild(el('div', 'acts'));
+    const awake = pod.state === 'running' || pod.state === 'starting';
+    const btn = (label, verb, cls) => {
+      const b = acts.appendChild(el('button', cls || 'ghost-btn', label));
+      b.onclick = () => podAction(pod, verb);
+      return b;
+    };
+    if (pod.desired === 'stopped' || !awake) btn('Start', 'start');
+    else {
+      const s = btn('Sleep', 'sleep');
+      if (pod.idleTimeout === 0) { s.disabled = true; s.title = 'Always-on pods do not sleep'; }
+    }
+    btn('Restart', 'restart');
+    if (pod.desired !== 'stopped') btn('Stop', 'stop');
+    btn('Rollback', 'rollback');
+    btn('Logs', 'logs');
+    btn('Delete', 'delete', 'danger-btn');
+    table.appendChild(tr);
+  }
+}
+
+async function podAction(pod, verb) {
+  if (verb === 'logs') return selectPod(pod.name);
+  const ask = {
+    stop: `Stop ${pod.name}? It answers 503 until you start it again.`,
+    rollback: `Roll ${pod.name} back to its previous release?\n\nThe current release ${pod.release} is deleted.`,
+    delete: `Delete pod ${pod.name} from the server?\n\nThis removes its releases, its data folder and its secrets for good. It cannot be undone.`,
+  }[verb];
+  if (ask && !confirm(ask)) return;
+  try {
+    const path = `/api/pods/${encodeURIComponent(pod.name)}`;
+    if (verb === 'delete') {
+      await podsCall('DELETE', path);
+      if (state.pods.selected === pod.name) {
+        state.pods.selected = null;
+        $('#pods-detail-card').classList.add('hidden');
+      }
+      toast(`Deleted ${pod.name}`);
+    } else {
+      const res = await podsCall('POST', `${path}/${verb}`);
+      toast(`${pod.name}: ${res.pod.state}${res.release ? ` (release ${res.release})` : ''}`);
+    }
+  } catch (err) {
+    toast(`${pod.name}: ${err.message}`, true);
+  }
+  refreshPods();
+  if (state.pods.selected === pod.name) loadPodLogs();
+}
+
+function selectPod(name) {
+  state.pods.selected = name;
+  const card = $('#pods-detail-card');
+  if (!card) return;
+  card.classList.remove('hidden');
+  $('#pods-logs-title').textContent = `Logs · ${name}`;
+  document.querySelectorAll('#pods-table tr').forEach((tr) => tr.classList.toggle('sel', tr.dataset.name === name));
+  loadPodLogs();
+  loadPodSecrets();
+}
+
+async function loadPodLogs() {
+  const name = state.pods.selected;
+  const pre = $('#pods-logs');
+  if (!name || !pre) return;
+  const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+  try {
+    const { lines } = await podsCall('GET', `/api/pods/${encodeURIComponent(name)}/logs?n=500`);
+    if (state.pods.selected !== name) return;
+    pre.innerHTML = '';
+    if (!lines.length) pre.appendChild(el('span', null, 'No output yet.'));
+    for (const line of lines) {
+      const kind = line.slice(25, 29);
+      pre.appendChild(el('span', kind === 'err ' ? 'l-err' : kind === 'cpod' ? 'l-cpod' : '', line));
+      pre.appendChild(document.createTextNode('\n'));
+    }
+    if (atBottom) pre.scrollTop = pre.scrollHeight;
+  } catch (err) {
+    pre.textContent = err.message;
+  }
+}
+
+async function loadPodSecrets() {
+  const name = state.pods.selected;
+  const box = $('#pods-secrets');
+  if (!name || !box) return;
+  box.innerHTML = '';
+  let keys = [];
+  try {
+    ({ keys } = await podsCall('GET', `/api/pods/${encodeURIComponent(name)}/env`));
+  } catch (err) {
+    box.appendChild(el('p', 'hint', err.message));
+    return;
+  }
+  if (!keys.length) box.appendChild(el('p', 'hint', 'No secrets yet.'));
+  for (const key of keys) {
+    const row = box.appendChild(el('div', 'pods-secret'));
+    row.appendChild(el('span', null, key));
+    const rm = row.appendChild(el('button', 'ghost-btn', 'Remove'));
+    rm.onclick = async () => {
+      if (!confirm(`Remove ${key} from ${name}? A running pod restarts.`)) return;
+      try {
+        await podsCall('PATCH', `/api/pods/${encodeURIComponent(name)}/env`, { unset: [key] });
+        loadPodSecrets();
+        loadPodLogs();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  }
+  const k = field('Name', 'text', '', 'DATABASE_URL');
+  const v = field('Value', 'password', '', 'value');
+  box.append(k, v);
+  const set = el('button', 'primary-btn', 'Set secret');
+  set.onclick = async () => {
+    const key = k.querySelector('input').value.trim();
+    if (!key) return;
+    try {
+      const res = await podsCall('PATCH', `/api/pods/${encodeURIComponent(name)}/env`, { set: { [key]: v.querySelector('input').value } });
+      toast(`${key} saved${res.restarted ? ' — pod restarted' : ''}`);
+      loadPodSecrets();
+      loadPodLogs();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  box.appendChild(el('div', 'actions')).appendChild(set);
+  box.appendChild(el('p', 'hint', 'Values are write-only: they go to the server and are never shown again. Changing one restarts a running pod.'));
+}
+
+async function podsDeploy() {
+  const p = activeProject();
+  const info = state.pods.info;
+  if (!p || !info || !info.manifest || !info.manifest.valid) return;
+  let host = info.admin;
+  try { host = new URL(info.origin).host; } catch (_) {}
+  if (!confirm(`Deploy ${p.name} to ${host} as pod "${podManifestName(info)}"?`)) return;
+
+  let jobId;
+  try {
+    ({ jobId } = await api('/api/deploy/run', { method: 'POST', body: { id: p.id, engine: 'cpod' } }));
+  } catch (err) {
+    return toast(err.message, true);
+  }
+  state.pods.jobId = jobId;
+  syncPodsDeployButton();
+  $('#pods-deploy-card').classList.remove('hidden');
+  $('#pods-deploy-urls').innerHTML = '';
+  pollPodsDeploy(p.id, jobId);
+}
+
+async function pollPodsDeploy(projectId, jobId) {
+  let job;
+  try {
+    job = await api(`/api/deploy/job?jobId=${encodeURIComponent(jobId)}`);
+  } catch (err) {
+    state.pods.jobId = null;
+    syncPodsDeployButton();
+    return toast(err.message, true);
+  }
+  const pre = $('#pods-deploy-log');
+  const pill = $('#pods-deploy-status');
+  const sameProject = activeProject() && activeProject().id === projectId;
+  if (pre && sameProject) {
+    pre.innerHTML = '';
+    for (const line of job.log) {
+      const cls = line.startsWith('!') ? 'l-err' : line.startsWith('→') || line.startsWith('Deployed') ? 'l-cpod' : '';
+      pre.appendChild(el('span', cls, line));
+      pre.appendChild(document.createTextNode('\n'));
+    }
+    pre.scrollTop = pre.scrollHeight;
+    pill.textContent = job.status;
+    pill.className = 'pill ' + (job.status === 'done' ? 'ok' : job.status === 'failed' ? 'bad' : '');
+  }
+  if (job.status === 'running') {
+    setTimeout(() => pollPodsDeploy(projectId, jobId), 600);
+    return;
+  }
+  state.pods.jobId = null;
+  syncPodsDeployButton();
+  if (job.status === 'done') {
+    const urls = (job.result && job.result.urls) || [];
+    const box = $('#pods-deploy-urls');
+    if (box && sameProject) {
+      box.innerHTML = '';
+      for (const u of urls) {
+        const b = box.appendChild(el('button', 'pod-route', u));
+        b.onclick = () => openUrl(u);
+      }
+    }
+    toast(`Deployed${urls[0] ? ' — ' + urls[0] : ''}`);
+  } else {
+    toast(`Deploy ${job.status}${job.error ? ': ' + job.error : ''}`, true);
+  }
+  if (sameProject) refreshPods();
 }
 
 /* --------------------------------------------------------------- git */
@@ -2398,6 +3209,7 @@ function renderSettings() {
   for (const opt of [
     ['', 'Not set'],
     ['ftp', 'FTP / SFTP sync (shared hosting, cPanel)'],
+    ['cpod', 'cPanel Node app as a pod (cpod — set up in the Pods tab)'],
     ['git', 'git push'],
     ['command', 'Custom command'],
   ]) typeSel.appendChild(new Option(opt[1], opt[0]));
@@ -2463,6 +3275,8 @@ function renderSettings() {
     ['deploy', 'Deploy', !!(p.deploy && p.deploy.type) || !!(p.ftp && p.ftp.host)],
     ['cpanel', 'cPanel', !!(p.cpanelTabs && p.cpanelTabs.length)],
     ['ftp', 'FTP', !!(p.ftp && p.ftp.host)],
+    ['pods', 'Pods', !!(p.cpod && p.cpod.server) || !!meta.caps.pod || (!!meta.caps.node && !!(p.cpanelTabs && p.cpanelTabs.length))],
+    ['hosting', 'Hosting', !!(p.cpanelTabs && p.cpanelTabs.length) || !!(p.hosting && p.hosting.user)],
   ];
   const overrides = { ...(p.tabs || {}) };
   for (const [id, label, auto] of OPTIONAL) {
@@ -3913,6 +4727,14 @@ function wireUi() {
     toast('Cancelling…');
   };
 
+  // pods
+  $('#pods-deploy').onclick = () => podsDeploy();
+  $('#pods-refresh').onclick = () => { const p = activeProject(); if (p) showPods(p); };
+  $('#pods-dashboard').onclick = () => {
+    const info = state.pods.info;
+    if (info && info.admin) openUrl(info.admin + '/');
+  };
+
   // git
   $('#git-refresh').onclick = loadGitStatus;
   $('#git-stage-all').onclick = () => gitAction('Staged everything', () =>
@@ -4345,6 +5167,14 @@ function buildCommands() {
     run: () => { showTab('claude'); startClaude(false); } });
   add({ id: 'claude:restart', title: 'Claude: Restart session', group: 'Claude', icon: 'claude',
     run: () => { showTab('claude'); startClaude(true); } });
+  // One command per permission mode: `claude --permission-mode <mode>` in the
+  // project's Claude terminal.
+  for (const m of state.claude.permissionModes || []) {
+    const name = m.id === 'default' ? 'default permissions' : permissionLabel(m.id);
+    add({ id: `claude:mode:${m.id}`, title: `Claude: Start with ${name}`, group: 'Claude', icon: 'claude',
+      sub: m.id === 'default' ? 'claude' : `claude --permission-mode ${m.id}`,
+      run: () => startClaudeWithMode(m.id) });
+  }
 
   const meta = state.meta[p.id] || { tabs: {}, caps: {} };
 
@@ -4371,6 +5201,23 @@ function buildCommands() {
   if (meta.tabs.deploy) {
     add({ id: 'deploy:dry', title: 'Deploy: Dry run', group: 'Deploy', icon: 'deploy', run: () => { showTab('deploy'); setTimeout(() => startDeploy(true), 200); } });
     add({ id: 'deploy:go', title: 'Deploy: Deploy now', group: 'Deploy', icon: 'deploy', run: () => { showTab('deploy'); setTimeout(() => startDeploy(false), 200); } });
+  }
+
+  // Pods (cpod on cPanel)
+  if (meta.tabs.pods) {
+    add({ id: 'pods:open', title: 'Pods: Open', group: 'Pods', icon: 'pods', run: () => showTab('pods') });
+    if (p.cpod && p.cpod.server) {
+      add({ id: 'pods:deploy', title: 'Pods: Deploy to cPanel', group: 'Pods', icon: 'pods', run: () => { showTab('pods'); setTimeout(() => podsDeploy(), 600); } });
+    }
+  }
+
+  // Hosting (cPanel account through its API)
+  if (meta.tabs.hosting) {
+    const go = (view) => () => { state.hosting.view = view; state.hosting.db = null; showTab('hosting'); };
+    add({ id: 'hosting:overview', title: 'Hosting: Overview', group: 'Hosting', icon: 'hosting', sub: 'Account usage, this project’s domains and databases', run: go('overview') });
+    add({ id: 'hosting:domains', title: 'Hosting: Domains', group: 'Hosting', icon: 'hosting', sub: 'Subdomains, addon domains, SSL, routing to cpod', run: go('domains') });
+    add({ id: 'hosting:databases', title: 'Hosting: Databases', group: 'Hosting', icon: 'hosting', sub: 'MySQL databases, users, stats and browsing', run: go('databases') });
+    add({ id: 'hosting:new-site', title: 'Hosting: New site', group: 'Hosting', icon: 'hosting', sub: 'Domain + database + deploy in one go', run: () => { showTab('hosting'); setTimeout(() => openNewSite(activeProject()), 400); } });
   }
 
   // cPanel subtabs

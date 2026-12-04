@@ -75,7 +75,7 @@ function detect(project) {
   } catch (_) {}
 
   if (!present) {
-    return { missing: true, git: false, tasks: [], node: false, docker: false, php: false, env: false };
+    return { missing: true, git: false, tasks: [], node: false, docker: false, php: false, env: false, pod: false };
   }
 
   const tasks = [...nodeScripts(dir), ...phpTasks(dir), ...dockerTasks(dir)];
@@ -87,6 +87,7 @@ function detect(project) {
     php: exists(dir, 'composer.json') || exists(dir, 'artisan'),
     docker: dockerTasks(dir).length > 0,
     env: exists(dir, '.env') || exists(dir, '.env.example'),
+    pod: exists(dir, 'pod.json'),
     tasks,
   };
 }
@@ -107,6 +108,12 @@ function visibleTabs(project, caps) {
     // Deploy is opt-in: only when a deploy target is explicitly configured.
     // FTP alone gives you the manual two-pane transfer, not a Deploy tab.
     deploy: !!(project.deploy && project.deploy.type),
+    // Pods: linked to a cpod server, has a pod.json, or is a Node app that
+    // already lives on a cPanel account.
+    pods: !!(project.cpod && project.cpod.server) || !!caps.pod
+      || (!!caps.node && !!(project.cpanelTabs && project.cpanelTabs.length)),
+    // Hosting: the project has a cPanel account (address or API link).
+    hosting: !!(project.cpanelTabs && project.cpanelTabs.length) || !!(project.hosting && project.hosting.user),
   };
 
   const out = {};

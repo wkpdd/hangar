@@ -5,3 +5,5 @@ build/icon.iconset/
 .DS_Store
 *.log
 .env
+cpod/var/
+*.cpod

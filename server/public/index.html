@@ -73,6 +73,7 @@
           <select id="claude-model" title="Model"></select>
           <input id="claude-model-custom" class="hidden" type="text" placeholder="claude-sonnet-4-6" size="18" title="Full model name" />
           <select id="claude-effort" title="Effort level"></select>
+          <select id="claude-perm" title="Permission mode — applies the next time Claude starts"></select>
           <select id="claude-version" title="CLI version"></select>
           <input id="claude-custom" class="hidden" type="text" placeholder="2.1.100" size="9" title="Pinned CLI version" />
           <label class="check"><input id="claude-resume" type="checkbox" /> continue</label>
@@ -113,6 +114,30 @@
           <div id="deploy-log" class="deploy-log"></div>
         </div>
         <div id="deploy-history" class="deploy-history"></div>
+      </div>
+
+      <div class="pane" data-pane="pods">
+        <div class="bar">
+          <span id="pods-server" class="pill">not linked</span>
+          <span id="pods-meta" class="crumb-path"></span>
+          <span class="spacer"></span>
+          <button id="pods-refresh" class="ghost-btn hidden">Refresh</button>
+          <button id="pods-dashboard" class="ghost-btn hidden" title="Open cpod's own dashboard in the browser">Dashboard</button>
+          <button id="pods-deploy" class="primary-btn hidden">Deploy</button>
+        </div>
+        <div id="pods-body" class="pods-body"></div>
+      </div>
+
+      <div class="pane" data-pane="hosting">
+        <div class="bar">
+          <span id="hosting-account" class="pill">not connected</span>
+          <div id="hosting-subtabs" class="subtabs"></div>
+          <span class="spacer"></span>
+          <span id="hosting-meta" class="crumb-path"></span>
+          <button id="hosting-refresh" class="ghost-btn hidden">Refresh</button>
+          <button id="hosting-newsite" class="primary-btn hidden">New site</button>
+        </div>
+        <div id="hosting-body" class="pods-body hosting-body"></div>
       </div>
 
       <div class="pane" data-pane="git">
@@ -259,6 +284,7 @@
 <script src="/vendor/xterm/lib/xterm.js"></script>
 <script src="/vendor/addon-fit/lib/addon-fit.js"></script>
 <script src="/vendor/addon-web-links/lib/addon-web-links.js"></script>
+<script src="/hosting.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

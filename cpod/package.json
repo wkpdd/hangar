@@ -1,0 +1,18 @@
+{
+  "name": "cpod",
+  "version": "0.1.0",
+  "description": "Docker-like pods for Node.js apps on shared cPanel hosting. Zero dependencies.",
+  "main": "app.js",
+  "bin": {
+    "cpod": "bin/cpod.js"
+  },
+  "scripts": {
+    "start": "node app.js",
+    "test": "node --test --test-concurrency=1 test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT",
+  "type": "commonjs"
+}

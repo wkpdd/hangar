@@ -4,14 +4,16 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 
+const cpod = require('./cpod');
 const ftp = require('./ftp');
 const git = require('./git');
 const paths = require('./paths');
 const { commandShell } = require('./shell');
 
 /**
- * One "Deploy" button, three engines:
+ * One "Deploy" button, four engines:
  *   ftp     — sync a local folder to the server (shared hosting / cPanel)
+ *   cpod    — ship a Node app as a pod to cpod on a cPanel account (see cpod.js)
  *   git     — build, then push the current branch
  *   command — whatever the project already uses
  *
@@ -361,7 +363,8 @@ async function deployCommand(job, project) {
 
 function start(project, opts = {}) {
   const cfg = project.deploy || {};
-  const type = cfg.type || (project.ftp && project.ftp.host ? 'ftp' : 'command');
+  // The Pods tab deploys with cpod whatever the project's usual engine is.
+  const type = opts.engine === 'cpod' ? 'cpod' : cfg.type || (project.ftp && project.ftp.host ? 'ftp' : 'command');
   const job = newJob(project, type, opts.dryRun);
 
   (async () => {
@@ -374,6 +377,7 @@ function start(project, opts = {}) {
       if (job.cancelled) throw new Error('Cancelled');
 
       if (type === 'ftp') await deployFtp(job, project, opts);
+      else if (type === 'cpod') await cpod.deploy(job, project, (line) => log(job, line));
       else if (type === 'git') await deployGit(job, project);
       else await deployCommand(job, project);
 

@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>cpod</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --panel: #ffffff; --line: #e3e2de; --text: #1d1d1b; --muted: #75736d;
+    --accent: #2f6fde; --ok: #1f9d55; --warn: #c98a00; --bad: #d64545; --idle: #9a9891;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #141414; --panel: #1c1c1c; --line: #2c2c2c; --text: #e9e7e2; --muted: #9a978f; --accent: #6d9bff; --idle: #6b6963; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .2px; }
+  header .meta { color: var(--muted); font-size: 12.5px; }
+  header .spacer { flex: 1; }
+  main { padding: 18px 20px; max-width: 1280px; margin: 0 auto; }
+  button { font: inherit; font-size: 12.5px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  input { font: inherit; padding: 6px 9px; border-radius: 6px; border: 1px solid var(--line); background: var(--panel); color: var(--text); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  .login { max-width: 420px; margin: 14vh auto; padding: 24px; }
+  .login h2 { margin: 0 0 6px; font-size: 18px; }
+  .login p { color: var(--muted); margin: 0 0 16px; }
+  .login form { display: flex; gap: 8px; }
+  .login input { flex: 1; }
+  .err { color: var(--bad); margin-top: 10px; min-height: 1.4em; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  tr.sel td { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .name { font-weight: 600; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 7px; background: var(--idle); vertical-align: 1px; }
+  .s-running .dot { background: var(--ok); }
+  .s-starting .dot { background: var(--warn); }
+  .s-crashed .dot { background: var(--bad); }
+  .s-stopped .dot { background: transparent; border: 1.5px solid var(--idle); }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); font-size: 12.5px; }
+  .routes span { display: inline-block; font-family: var(--mono); font-size: 12px; padding: 1px 6px; margin: 1px 4px 1px 0; border-radius: 4px; background: color-mix(in srgb, var(--text) 7%, transparent); }
+  .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .empty { padding: 36px; text-align: center; color: var(--muted); }
+  .panel { margin-top: 16px; display: grid; grid-template-columns: 1fr 300px; gap: 16px; }
+  .panel h3 { margin: 0; font-size: 13px; }
+  .panel .head { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  pre.logs { margin: 0; padding: 12px; height: 380px; overflow: auto; font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; }
+  .l-err { color: var(--bad); }
+  .l-cpod { color: var(--accent); }
+  .secrets { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .secrets .key { display: flex; justify-content: space-between; align-items: center; font-family: var(--mono); font-size: 12.5px; }
+  .secrets form { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+  .note { font-size: 12px; color: var(--muted); }
+  @media (max-width: 860px) {
+    .panel { grid-template-columns: 1fr; }
+    .hide-sm { display: none; }
+    main { padding: 12px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>cpod</h1>
+  <span class="meta" id="meta"></span>
+  <span class="spacer"></span>
+  <button id="logout" hidden>Sign out</button>
+</header>
+<main id="app"></main>
+
+<script>
+(function () {
+  'use strict';
+  var ADMIN = '__CPOD_ADMIN__';
+  var KEY = 'cpod.token';
+  var app = document.getElementById('app');
+  var token = '';
+  var selected = null;
+  var timer = null;
+  var busy = false;
+
+  try { token = localStorage.getItem(KEY) || ''; } catch (_) {}
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function store(v) { try { if (v) localStorage.setItem(KEY, v); else localStorage.removeItem(KEY); } catch (_) {} }
+
+  function api(method, path, body) {
+    var opts = { method: method, headers: { authorization: 'Bearer ' + token } };
+    if (body) { opts.headers['content-type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    return fetch(ADMIN + '/api' + path, opts).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (res.status === 401) { logout('That token was not accepted.'); throw new Error('unauthorized'); }
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      });
+    });
+  }
+
+  function logout(message) {
+    token = ''; store(''); selected = null;
+    clearInterval(timer);
+    renderLogin(message || '');
+  }
+
+  function renderLogin(message) {
+    document.getElementById('logout').hidden = true;
+    document.getElementById('meta').textContent = '';
+    app.innerHTML = '<div class="card login"><h2>Sign in</h2>'
+      + '<p>Paste the admin token (CPOD_TOKEN, or the contents of var/token on the server).</p>'
+      + '<form id="lf"><input id="tok" type="password" autocomplete="off" placeholder="token" autofocus>'
+      + '<button class="primary">Open</button></form><div class="err">' + esc(message) + '</div></div>';
+    document.getElementById('lf').onsubmit = function (e) {
+      e.preventDefault();
+      token = document.getElementById('tok').value.trim();
+      if (!token) return;
+      api('GET', '/status').then(function () { store(token); start(); }).catch(function (err) {
+        if (err.message !== 'unauthorized') renderLogin(err.message);
+      });
+    };
+  }
+
+  function ago(s) {
+    if (!s) return '—';
+    if (s < 120) return s + 's';
+    if (s < 7200) return Math.round(s / 60) + 'm';
+    if (s < 172800) return Math.round(s / 3600) + 'h';
+    return Math.round(s / 86400) + 'd';
+  }
+
+  function routes(r) {
+    if (!r) return '';
+    var items = r.hosts.concat(r.paths);
+    if (r.default) items.push('(default)');
+    return items.map(function (x) { return '<span>' + esc(x) + '</span>'; }).join('');
+  }
+
+  function shell() {
+    app.innerHTML = '<div class="card"><table><thead><tr>'
+      + '<th>Pod</th><th>Routes</th><th class="hide-sm">Memory</th><th class="hide-sm">Uptime</th>'
+      + '<th class="hide-sm">Release</th><th>Actions</th></tr></thead><tbody id="rows"></tbody></table></div>'
+      + '<div class="panel" id="panel" hidden>'
+      + '<div class="card"><div class="head"><h3 id="ltitle">Logs</h3><span class="spacer" style="flex:1"></span>'
+      + '<button id="lrefresh">Refresh</button></div><pre class="logs" id="logs"></pre></div>'
+      + '<div class="card"><div class="head"><h3>Secrets</h3></div><div class="secrets" id="secrets"></div></div>'
+      + '</div>';
+    document.getElementById('lrefresh').onclick = loadLogs;
+  }
+
+  function renderRows(pods) {
+    var tbody = document.getElementById('rows');
+    if (!tbody) return;
+    if (!pods.length) {
+      tbody.innerHTML = '<tr><td colspan="6"><div class="empty">No pods yet. Deploy one with <span class="mono">cpod deploy</span>.</div></td></tr>';
+      return;
+    }
+    tbody.innerHTML = pods.map(function (p) {
+      var awake = p.state === 'running' || p.state === 'starting';
+      var stopped = p.desired === 'stopped';
+      var state = p.state + (p.restartIn != null ? ' · retry ' + p.restartIn + 's' : '');
+      return '<tr class="s-' + esc(p.state) + (selected === p.name ? ' sel' : '') + '" data-name="' + esc(p.name) + '">'
+        + '<td><div class="name"><span class="dot"></span>' + esc(p.name) + '</div>'
+        + '<div class="muted" style="font-size:12px">' + esc(state) + (p.crashes ? ' · ' + esc(p.crashes) + ' crash(es)' : '')
+        + (p.lastError ? '<br><span title="' + esc(p.lastError) + '">' + esc(p.lastError.slice(0, 80)) + '</span>' : '') + '</div></td>'
+        + '<td class="routes">' + routes(p.routes) + '</td>'
+        + '<td class="hide-sm mono">' + (p.rssMb != null ? esc(p.rssMb) : '—') + ' / ' + esc(p.memory) + ' MB</td>'
+        + '<td class="hide-sm">' + ago(p.uptime) + (p.idleTimeout === 0 ? ' <span class="muted">· always on</span>' : '') + '</td>'
+        + '<td class="hide-sm mono">' + esc(p.release || '—') + '</td>'
+        + '<td><div class="actions">'
+        + (stopped || !awake
+          ? '<button data-act="start">Start</button>'
+          : '<button data-act="sleep"' + (p.idleTimeout === 0 ? ' disabled title="always-on pods do not sleep"' : '') + '>Sleep</button>')
+        + '<button data-act="restart">Restart</button>'
+        + (stopped ? '' : '<button data-act="stop">Stop</button>')
+        + '<button data-act="rollback" class="danger">Rollback</button>'
+        + '<button data-act="logs">Logs</button>'
+        + '</div></td></tr>';
+    }).join('');
+  }
+
+  function refresh() {
+    if (busy) return;
+    api('GET', '/status').then(function (s) {
+      document.getElementById('meta').textContent = 'v' + s.version + ' · Node ' + s.node + ' · '
+        + s.budget.usedMb + '/' + s.budget.mb + ' MB awake · sandbox ' + (s.sandbox ? s.sandboxMode : 'off') + ' · ' + s.role;
+      renderRows(s.pods);
+    }).catch(function () {});
+  }
+
+  function act(name, verb) {
+    if (verb === 'logs') { select(name); return; }
+    if (verb === 'rollback' && !confirm('Roll ' + name + ' back to its previous release? The current release is deleted.')) return;
+    if (verb === 'stop' && !confirm('Stop ' + name + '? It answers 503 until started again.')) return;
+    busy = true;
+    api('POST', '/pods/' + encodeURIComponent(name) + '/' + verb).catch(function (err) {
+      alert(name + ': ' + err.message);
+    }).then(function () {
+      busy = false;
+      refresh();
+      if (selected === name) loadLogs();
+    });
+  }
+
+  function select(name) {
+    selected = name;
+    document.getElementById('panel').hidden = false;
+    document.getElementById('ltitle').textContent = 'Logs · ' + name;
+    refresh();
+    loadLogs();
+    loadSecrets();
+  }
+
+  function loadLogs() {
+    if (!selected) return;
+    var pre = document.getElementById('logs');
+    var atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 30;
+    api('GET', '/pods/' + encodeURIComponent(selected) + '/logs?n=500').then(function (d) {
+      pre.innerHTML = d.lines.map(function (l) {
+        var cls = / err /.test(l.slice(24, 29)) ? 'l-err' : / cpod /.test(l.slice(24, 30)) ? 'l-cpod' : '';
+        return '<span class="' + cls + '">' + esc(l) + '</span>';
+      }).join('\n') || '<span class="muted">No output yet.</span>';
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    }).catch(function (err) { pre.textContent = err.message; });
+  }
+
+  function loadSecrets() {
+    var box = document.getElementById('secrets');
+    var name = selected;
+    api('GET', '/pods/' + encodeURIComponent(name) + '/env').then(function (d) {
+      box.innerHTML = (d.keys.length
+        ? d.keys.map(function (k) { return '<div class="key"><span>' + esc(k) + '</span><button data-unset="' + esc(k) + '" class="danger">Remove</button></div>'; }).join('')
+        : '<div class="note">No secrets yet.</div>')
+        + '<form id="sf"><input id="sk" placeholder="KEY" autocomplete="off" pattern="[A-Za-z_][A-Za-z0-9_]*">'
+        + '<input id="sv" placeholder="value" type="password" autocomplete="off">'
+        + '<button class="primary">Set secret</button>'
+        + '<div class="note">Values are write-only here. Changing one restarts a running pod.</div></form>';
+      box.querySelectorAll('[data-unset]').forEach(function (b) {
+        b.onclick = function () {
+          if (!confirm('Remove ' + b.getAttribute('data-unset') + '?')) return;
+          api('PATCH', '/pods/' + encodeURIComponent(name) + '/env', { unset: [b.getAttribute('data-unset')] })
+            .then(loadSecrets).catch(function (err) { alert(err.message); });
+        };
+      });
+      document.getElementById('sf').onsubmit = function (e) {
+        e.preventDefault();
+        var k = document.getElementById('sk').value.trim();
+        var v = document.getElementById('sv').value;
+        if (!k) return;
+        var set = {}; set[k] = v;
+        api('PATCH', '/pods/' + encodeURIComponent(name) + '/env', { set: set })
+          .then(function () { loadSecrets(); loadLogs(); }).catch(function (err) { alert(err.message); });
+      };
+    }).catch(function (err) { box.textContent = err.message; });
+  }
+
+  app.addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    var row = btn.closest('tr[data-name]');
+    if (row) act(row.getAttribute('data-name'), btn.getAttribute('data-act'));
+  });
+
+  document.getElementById('logout').onclick = function () { logout(''); };
+
+  function start() {
+    document.getElementById('logout').hidden = false;
+    shell();
+    refresh();
+    clearInterval(timer);
+    timer = setInterval(function () {
+      refresh();
+      if (selected && !document.hidden) loadLogs();
+    }, 3000);
+  }
+
+  if (token) start(); else renderLogin('');
+})();
+</script>
+</body>
+</html>

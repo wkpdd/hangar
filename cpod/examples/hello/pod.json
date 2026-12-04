@@ -1,0 +1,9 @@
+{
+  "name": "hello",
+  "entry": "server.js",
+  "memory": 64,
+  "idleTimeout": 600,
+  "listen": "socket",
+  "routes": { "paths": ["/hello"] },
+  "stripPath": true
+}

@@ -6,14 +6,16 @@
   "scripts": {
     "server": "node server/index.js",
     "test": "node --test test/*.test.js",
+    "test:cpod": "node --test --test-concurrency=1 cpod/test/*.test.js",
     "start": "electron .",
     "build:mac": "node scripts/build-mac.js",
     "build:win": "node scripts/build-win.js",
     "icon:win": "electron scripts/make-ico.js",
-    "postinstall": "node scripts/fix-native.js"
+    "postinstall": "node scripts/fix-native.js",
+    "build:installer": "node scripts/build-win.js && node scripts/build-installer.js"
   },
   "keywords": [],
-  "author": "",
+  "author": "h47.io",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
@@ -28,6 +30,7 @@
   },
   "devDependencies": {
     "@electron/packager": "^20.0.3",
-    "electron": "^43.2.0"
+    "electron": "^43.2.0",
+    "electron-builder": "^26.18.0"
   }
 }

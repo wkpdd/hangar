@@ -1,0 +1,10 @@
+{
+  "name": "visits",
+  "entry": "server.js",
+  "env": { "NODE_ENV": "production" },
+  "memory": 96,
+  "idleTimeout": 600,
+  "listen": "port",
+  "routes": { "hosts": ["visits.localhost"], "paths": ["/visits"] },
+  "stripPath": true
+}

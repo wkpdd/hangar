@@ -102,6 +102,13 @@ function normalizeProject(p, existing) {
         ? p.deploy.excludes
         : (existing?.deploy?.excludes || []),
     },
+    // cpod on the project's cPanel account; the admin token is in the OS store.
+    cpod: {
+      server: String(p.cpod?.server ?? existing?.cpod?.server ?? '').trim().replace(/\/+$/, ''),
+      dir: p.cpod?.dir ?? existing?.cpod?.dir ?? '.',
+    },
+    // The project's cPanel account for the Hosting tab; the API token is in the OS store.
+    hosting: normalizeHosting(p.hosting ?? existing?.hosting),
     // Explicit tab overrides; anything absent falls back to auto-detection.
     tabs: p.tabs && typeof p.tabs === 'object' ? p.tabs : (existing?.tabs || {}),
     // User-defined commands surfaced in the Run tab.
@@ -119,6 +126,21 @@ function normalizeProject(p, existing) {
       user: ftp.user || '',
       rootPath: ftp.rootPath || '/',
     },
+  };
+}
+
+function normalizeHosting(h) {
+  const x = h && typeof h === 'object' ? h : {};
+  const str = (v) => String(v || '').trim();
+  return {
+    via: x.via === 'cpod' ? 'cpod' : 'token',
+    url: str(x.url).replace(/\/+$/, ''),
+    user: str(x.user),
+    pin: str(x.pin).replace(/[^0-9a-f]/gi, '').toUpperCase(),
+    domains: (Array.isArray(x.domains) ? x.domains : []).map((d) => str(d).toLowerCase()).filter(Boolean),
+    databases: (Array.isArray(x.databases) ? x.databases : [])
+      .filter((d) => d && d.name)
+      .map((d) => ({ name: str(d.name), user: str(d.user) })),
   };
 }
 
